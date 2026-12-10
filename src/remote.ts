@@ -36,7 +36,25 @@ const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCON
 // จึงไม่ไปตรงกับชื่อไฟล์ใน path
 const RETRY_TEXT = /(^|: )((No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b|Client is closed|Server sent FIN packet|Server closed connection unexpectedly|Socket closed due to transmission error|Timeout (\((control|data) socket\)|when trying to open data connection))/i;
 /** retry เฉพาะ error ของ connection (ต่อใหม่แล้วอาจหาย) รวม FTP 421 (เซิร์ฟเวอร์ปิด connection) ส่วน 530/550 ฯลฯ ไม่ retry */
-export const isRetryable = (e: any) => RETRY_CODES.has(e?.code) || e?.code === 421 || RETRY_TEXT.test(String(e?.message ?? e));
+export const isRetryable = (e: any) => e?.retry !== false && (RETRY_CODES.has(e?.code) || e?.code === 421 || RETRY_TEXT.test(String(e?.message ?? e)));
+
+/**
+ * rename ทับไม่ได้: ย้ายของเดิมไปเป็น .bak ก่อน ลบได้เมื่อของใหม่เข้าที่แล้วเท่านั้น ถ้าไม่สำเร็จย้ายของเดิมกลับ
+ * ย้ายกลับไม่ได้ → error ที่บอกชื่อไฟล์เดิม และห้าม retry (retry: false): retry จะเห็นไฟล์หายแล้วตัดสินผิด
+ */
+export async function renameAside(ops: { rename(from: string, to: string): Promise<unknown>; remove(path: string): Promise<unknown> }, rel: string, tmp: string, dst: string) {
+  const bak = `${dst}.${randomBytes(4).toString('hex')}.bak${TMP_EXT}`;
+  await ops.rename(dst, bak);
+  try {
+    await ops.rename(tmp, dst);
+  } catch (e: any) {
+    await ops.rename(bak, dst).catch(() => {
+      throw Object.assign(new Error(`${rel}: ย้ายไฟล์เข้าที่ไม่สำเร็จ ไฟล์เดิมบนเซิร์ฟเวอร์อยู่ที่ ${bak} (${e?.message ?? e})`), { retry: false });
+    });
+    throw e;
+  }
+  await ops.remove(bak).catch(() => {}); // ของใหม่เข้าที่แล้ว ลบของเดิมไม่ได้ก็แค่เหลือไฟล์ขยะ (ถูก ignore)
+}
 
 // ชื่อจากเซิร์ฟเวอร์เชื่อไม่ได้: ห้ามมีตัวแบ่ง path หรือชี้ขึ้นไปนอกโฟลเดอร์
 export const safeName = (n: string) => n !== '' && n !== '.' && n !== '..' && !/[/\\]/.test(n);
@@ -117,11 +135,9 @@ export class Remote implements RemoteFs {
         try {
           await c.posixRename(tmp, dst);
         } catch (e: any) {
-          // เฉพาะเซิร์ฟเวอร์ที่ไม่มี posix-rename: ลบของเดิมก่อนแล้ว rename
-          // error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามลบไฟล์จริง
+          // เฉพาะเซิร์ฟเวอร์ที่ไม่มี posix-rename (rename ธรรมดาทับไม่ได้) error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามแตะไฟล์จริง
           if (!/does not support/i.test(String(e?.message))) throw e;
-          await c.delete(dst, true);
-          await c.rename(tmp, dst);
+          await renameAside({ rename: (a, b) => c.rename(a, b), remove: f => c.delete(f, true) }, rel, tmp, dst);
         }
       } catch (e) {
         await c.delete(tmp, true).catch(() => {});

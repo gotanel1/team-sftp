@@ -5,7 +5,7 @@ import { posix } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { FileStat } from './conflict';
-import { RemoteEntry, RemoteFs, TMP_EXT, isRetryable, safeName } from './remote';
+import { RemoteEntry, RemoteFs, TMP_EXT, isRetryable, renameAside, safeName } from './remote';
 
 export interface FtpOptions {
   host: string;
@@ -174,7 +174,7 @@ export class FtpRemote implements RemoteFs {
         } catch (e) {
           // เฉพาะเซิร์ฟเวอร์ที่ไม่ยอม rename ทับ error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามแตะไฟล์จริง
           if (!isOverwriteRefused(e)) throw e;
-          await this.replace(c, rel, tmp, dst);
+          await renameAside({ rename: (a, b) => c.rename(a, b), remove: f => c.remove(f) }, rel, tmp, dst);
         }
       } catch (e) {
         await c.remove(tmp).catch(() => {});
@@ -184,22 +184,6 @@ export class FtpRemote implements RemoteFs {
       if (!s) throw new Error(`${rel} หายไปหลังอัปโหลด`);
       return s;
     });
-  }
-
-  /** rename ทับไม่ได้: ย้ายของเดิมออกก่อน ลบได้เมื่อของใหม่เข้าที่แล้วเท่านั้น ถ้าไม่สำเร็จย้ายของเดิมกลับ */
-  private async replace(c: Client, rel: string, tmp: string, dst: string) {
-    const bak = `${dst}.${hex()}.bak${TMP_EXT}`;
-    await c.rename(dst, bak);
-    try {
-      await c.rename(tmp, dst);
-    } catch (e: any) {
-      await c.rename(bak, dst).catch(() => {
-        // ไม่ใช้ข้อความที่ retry ได้: retry จะเห็นไฟล์หายแล้วตัดสินผิด ของเดิมยังอยู่ที่ bak
-        throw new Error(`${rel}: ย้ายไฟล์เข้าที่ไม่สำเร็จ ไฟล์เดิมบนเซิร์ฟเวอร์อยู่ที่ ${bak} (${e?.message ?? e})`);
-      });
-      throw e;
-    }
-    await c.remove(bak).catch(() => {}); // ของใหม่เข้าที่แล้ว ลบของเดิมไม่ได้ก็แค่เหลือไฟล์ขยะ (ถูก ignore)
   }
 
   writeFile(rel: string, data: Buffer): Promise<void> {

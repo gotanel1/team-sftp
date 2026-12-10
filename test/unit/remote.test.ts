@@ -97,11 +97,39 @@ describe('Remote.putAtomic', () => {
     expect(clients[0].rename).not.toHaveBeenCalled();
   });
 
-  it('เซิร์ฟเวอร์ไม่มี posix-rename → ลบของเดิมแล้ว rename', async () => {
-    const { r, clients } = setup({ ...base, posixRename: async () => { throw err('posixRename: Server does not support this extended request'); } });
+  const noPosix = async () => { throw err('posixRename: Server does not support this extended request'); };
+  const tmpRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/;
+  const bakRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
+  const deleted = (c: any) => c.delete.mock.calls.map((x: any[]) => x[0]);
+
+  it('เซิร์ฟเวอร์ไม่มี posix-rename → ย้ายของเดิมออก, rename ของใหม่เข้าที่, แล้วค่อยลบของเดิม', async () => {
+    const { r, clients } = setup({ ...base, posixRename: noPosix });
     await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
-    expect(clients[0].delete).toHaveBeenCalledWith('/root/a.txt', true);
-    expect(clients[0].rename).toHaveBeenCalled();
+    const [[dst, bak], [tmp, dst2]] = clients[0].rename.mock.calls;
+    expect([dst, dst2]).toEqual(['/root/a.txt', '/root/a.txt']);
+    expect(bak).toMatch(bakRe);
+    expect(tmp).toMatch(tmpRe);
+    expect(deleted(clients[0])).toEqual([bak]);
+  });
+
+  it('ย้ายของเดิมออกแล้ว rename ของใหม่ไม่ได้ → ย้ายของเดิมกลับ ไม่ลบไฟล์จริง', async () => {
+    const { r, clients } = setup({ ...base, posixRename: noPosix, rename: async (from: string) => { if (tmpRe.test(from)) throw err('rename: Failure'); } });
+    await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('rename: Failure');
+    const last = clients[0].rename.mock.calls.at(-1);
+    expect(last[0]).toMatch(bakRe);
+    expect(last[1]).toBe('/root/a.txt');
+    expect(deleted(clients[0])).not.toContain('/root/a.txt');
+  });
+
+  it('ย้ายกลับก็ไม่ได้ → error บอกชื่อไฟล์เดิม ไม่ลบไฟล์เดิม และไม่ retry', async () => {
+    const { r, clients, sleep } = setup({ ...base, posixRename: noPosix, rename: async (from: string) => { if (from !== '/root/a.txt') throw err('rename: Unexpected close event'); } });
+    const e = await r.putAtomic('a.txt', Buffer.from('x'), async () => {}).catch(x => x);
+    const bak = clients[0].rename.mock.calls[0][1];
+    expect(e.message).toContain(bak);
+    expect(deleted(clients[0])).not.toContain(bak);
+    expect(deleted(clients[0])).not.toContain('/root/a.txt');
+    expect(sleep).not.toHaveBeenCalled();
+    expect(clients).toHaveLength(1);
   });
 
   it('put ล้ม → พยายามลบ tmp', async () => {
