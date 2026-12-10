@@ -46,6 +46,11 @@
         "command": "teamSftp.refresh",
         "title": "Refresh",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "teamSftp.search",
+        "title": "Team SFTP: Search Remote Files",
+        "icon": "$(search)"
       }
     ],
     "views": {
@@ -58,6 +63,11 @@
     },
     "menus": {
       "view/title": [
+        {
+          "command": "teamSftp.search",
+          "when": "view == teamSftp.remote",
+          "group": "navigation"
+        },
         {
           "command": "teamSftp.refresh",
           "when": "view == teamSftp.remote",

@@ -190,6 +190,18 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('teamSftp.syncFolder', () => run(a => syncFolder(a, uriOf))),
     vscode.commands.registerCommand('teamSftp.downloadFolder', () => run(a => downloadFolder(a, uriOf))),
     vscode.commands.registerCommand('teamSftp.refresh', () => tree.refresh()),
+    vscode.commands.registerCommand('teamSftp.search', () =>
+      run(async a => {
+        // shortcut: อ่านรายการใหม่ทุกครั้ง (ไม่ cache) เซิร์ฟเวอร์ที่ไฟล์เยอะมากจะรอนาน ถ้าช้าเกินค่อยเพิ่ม cache
+        const files = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: 'Team SFTP: กำลังอ่านรายการไฟล์บนเซิร์ฟเวอร์…' },
+          () => walkRemote(a.ctx.remote, a.ignored),
+        );
+        const items = [...files.keys()].sort().map(rel => ({ label: path.posix.basename(rel), description: rel }));
+        const pick = await vscode.window.showQuickPick(items, { placeHolder: `ค้นหาชื่อไฟล์บนเซิร์ฟเวอร์ (${items.length} ไฟล์)`, matchOnDescription: true });
+        if (pick) await vscode.commands.executeCommand('teamSftp.openRemote', pick.description);
+      }),
+    ),
 
     vscode.commands.registerCommand('teamSftp.openRemote', (rel: string) =>
       run(async a => {
