@@ -16,6 +16,7 @@ export interface App {
   secretKey: string;
   pending: Set<string>;
   changed: Set<string>; // watcher เห็นว่าถูกแก้บนเซิร์ฟเวอร์ ยังไม่ได้ดาวน์โหลดหรืออัปโหลด
+  unsent: Set<string>; // save แล้วแต่อัปโหลดไม่สำเร็จ (เช่น ออฟไลน์) Resolve จะลองใหม่ให้
   ignored: (rel: string) => boolean;
   refreshStatus(): void;
 }
@@ -63,20 +64,29 @@ export async function writeLocal(a: App, rel: string, uri: vscode.Uri, content: 
   a.changed.delete(rel);
 }
 
-function uploaded(a: App, rel: string) {
+export function uploaded(a: App, rel: string) {
   a.pending.delete(rel);
   a.changed.delete(rel);
+  a.unsent.delete(rel);
   a.refreshStatus();
+}
+
+/** ไฟล์ที่ยังมี conflict marker ห้ามขึ้นเซิร์ฟเวอร์ */
+function hasMarkerError(rel: string, local: Buffer): boolean {
+  if (isBinary(local) || !hasMarkers(local.toString('utf8'))) return false;
+  vscode.window.showErrorMessage(`${rel} ยังมี conflict marker (<<<<<<<) อยู่ แก้ให้เสร็จก่อน แล้ว save อีกครั้ง`);
+  return true;
 }
 
 export async function uploadFlow(a: App, rel: string, uri: vscode.Uri, interactive: boolean): Promise<void> {
   const local = Buffer.from(await vscode.workspace.fs.readFile(uri));
-  if (!isBinary(local) && hasMarkers(local.toString('utf8'))) {
-    vscode.window.showErrorMessage(`${rel} ยังมี conflict marker (<<<<<<<) อยู่ แก้ให้เสร็จก่อน แล้ว save อีกครั้ง`);
-    return;
-  }
+  if (hasMarkerError(rel, local)) return;
   if (!interactive && a.pending.has(rel)) return; // กดยกเลิกไว้ ไม่ถามซ้ำตอน save
-  const r = await tryUpload(a.ctx, rel, local);
+  const r = await tryUpload(a.ctx, rel, local).catch(e => {
+    a.unsent.add(rel);
+    a.refreshStatus();
+    throw e;
+  });
   if (r.kind === 'uploaded') {
     uploaded(a, rel);
     if (r.metaFailed) vscode.window.showWarningMessage(`อัปโหลด ${rel} แล้ว แต่บันทึกชื่อผู้แก้ไม่สำเร็จ`);
@@ -87,8 +97,11 @@ export async function uploadFlow(a: App, rel: string, uri: vscode.Uri, interacti
 }
 
 async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buffer, r: ConflictResult): Promise<void> {
+  // ใส่ pending ก่อนถาม: แจ้งเตือนที่หายไปเองยังเหลือ ⚠ ใน status bar ทางที่จัดการสำเร็จจะเอาออกเอง
+  a.pending.add(rel);
+  a.refreshStatus();
   const d = r.decision;
-  const theirs = d.reason === 'deleted' ? undefined : (r.remoteContent ?? (await a.ctx.remote.get(rel)));
+  const theirs = d.reason === 'deleted' ? undefined : r.remoteContent; // changed/noBase มีเนื้อหาเสมอ (decide ต้องใช้ hash)
   const binary = isBinary(local) || (theirs !== undefined && isBinary(theirs));
   const choices = d.reason === 'deleted' ? ['อัปโหลดใหม่'] : binary ? ['เขียนทับ'] : ['ดู diff', 'Merge', 'เขียนทับ'];
   for (;;) {
@@ -107,14 +120,18 @@ async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buff
         'เขียนทับ',
       );
       if (ok !== 'เขียนทับ') continue;
-      await forceUpload(a.ctx, rel, local);
+      if (isDirty(uri)) {
+        vscode.window.showWarningMessage(`${rel}: save ก่อนแล้วกดเขียนทับอีกครั้ง`);
+        return;
+      }
+      const now = Buffer.from(await vscode.workspace.fs.readFile(uri)); // อ่านใหม่: ระหว่างรอกดปุ่มอาจ save เพิ่มไปแล้ว
+      if (hasMarkerError(rel, now)) return;
+      await forceUpload(a.ctx, rel, now);
       uploaded(a, rel);
       vscode.window.setStatusBarMessage(`$(check) เขียนทับ ${rel}`, 3000);
       return;
     }
-    a.pending.add(rel); // ยกเลิก ปิดแจ้งเตือน หรือ Merge ไม่ได้เพราะยังไม่ save
-    a.refreshStatus();
-    return;
+    return; // ยกเลิก ปิดแจ้งเตือน หรือ Merge ไม่ได้เพราะยังไม่ save: ยังค้างใน pending
   }
 }
 
@@ -122,12 +139,8 @@ async function mergeFlow(a: App, rel: string, uri: vscode.Uri, theirs: Buffer, r
   const ours = Buffer.from(await vscode.workspace.fs.readFile(uri)); // อ่านใหม่: ระหว่างรอกดปุ่มอาจ save เพิ่มไปแล้ว
   const base = (await a.ctx.bases.content(rel))?.toString('utf8') ?? ''; // ไม่มี base = merge แบบ 2 ฝั่ง
   const m = merge3(base, ours.toString('utf8'), theirs.toString('utf8'), user ?? 'เซิร์ฟเวอร์');
-  try {
-    await writeLocal(a, rel, uri, Buffer.from(m.text), { stat: remoteStat, data: theirs }); // ของบนเซิร์ฟเวอร์เป็น base ใหม่หลังเขียนเสร็จ
-  } catch (e) {
-    if (e instanceof DirtyError) { a.pending.add(rel); a.refreshStatus(); } // ยังค้าง conflict อยู่ ให้เห็นใน status bar
-    throw e;
-  }
+  // เขียนไม่ได้ (เช่น editor ยังไม่ save → DirtyError) ยังค้างใน pending ที่ resolveConflict ใส่ไว้
+  await writeLocal(a, rel, uri, Buffer.from(m.text), { stat: remoteStat, data: theirs }); // ของบนเซิร์ฟเวอร์เป็น base ใหม่หลังเขียนเสร็จ
   a.pending.delete(rel);
   a.refreshStatus();
   if (m.conflict) {

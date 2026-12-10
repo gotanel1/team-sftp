@@ -6,7 +6,7 @@ import * as vscode from 'vscode';
 import * as transfer from '../../src/transfer';
 import { App, DirtyError, uploadFlow, writeLocal } from '../../src/ui';
 
-vi.mock('../../src/transfer', async orig => ({ ...(await orig<typeof transfer>()), tryUpload: vi.fn() }));
+vi.mock('../../src/transfer', async orig => ({ ...(await orig<typeof transfer>()), tryUpload: vi.fn(), forceUpload: vi.fn() }));
 
 const ws = vscode.workspace as any;
 const win = vscode.window as any;
@@ -17,7 +17,7 @@ let uri: vscode.Uri;
 
 function makeApp() {
   const bases = { set: vi.fn(async () => {}), get: vi.fn(async () => undefined), content: vi.fn(async () => Buffer.from('base\n')) };
-  return { ctx: { bases, remote: {}, user: 'me' }, pending: new Set<string>(), changed: new Set<string>(), refreshStatus: vi.fn() } as unknown as App & { ctx: { bases: typeof bases } };
+  return { ctx: { bases, remote: {}, user: 'me' }, pending: new Set<string>(), changed: new Set<string>(), unsent: new Set<string>(), refreshStatus: vi.fn() } as unknown as App & { ctx: { bases: typeof bases } };
 }
 
 beforeEach(async () => {
@@ -29,6 +29,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.clearAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -78,5 +79,55 @@ describe('mergeFlow', () => {
     expect(a.refreshStatus).toHaveBeenCalled();
     expect(await readFile(file, 'utf8')).toBe('local\n');
     expect(await readdir(dir)).toEqual(['a.txt']);
+  });
+});
+
+const conflict = () => vi.mocked(transfer.tryUpload).mockResolvedValue({ kind: 'conflict', decision: { kind: 'conflict', reason: 'changed', user: 'bob' }, remoteStat: stat, remoteContent: Buffer.from('theirs\n') });
+
+describe('uploadFlow', () => {
+  it('a conflict is in pending while the prompt is showing (a toast that hides itself still leaves it in the status bar)', async () => {
+    const a = makeApp();
+    conflict();
+    let pendingAtPrompt: boolean | undefined;
+    vi.spyOn(win, 'showWarningMessage').mockImplementation(async () => { pendingAtPrompt = a.pending.has('a.txt'); return undefined; });
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(pendingAtPrompt).toBe(true);
+    expect(a.pending.has('a.txt')).toBe(true);
+  });
+
+  it('a failed upload is remembered as unsent until an upload succeeds', async () => {
+    const a = makeApp();
+    vi.mocked(transfer.tryUpload).mockRejectedValueOnce(new Error('offline'));
+    await expect(uploadFlow(a, 'a.txt', uri, false)).rejects.toThrow('offline');
+    expect(a.unsent.has('a.txt')).toBe(true);
+    expect(a.refreshStatus).toHaveBeenCalled();
+    vi.mocked(transfer.tryUpload).mockResolvedValueOnce({ kind: 'uploaded' });
+    await uploadFlow(a, 'a.txt', uri, false);
+    expect(a.unsent.has('a.txt')).toBe(false);
+  });
+
+  it('overwrite uploads the file as it is on disk when confirmed, not as it was when the conflict was found', async () => {
+    const a = makeApp();
+    conflict();
+    vi.mocked(transfer.forceUpload).mockResolvedValue({ kind: 'uploaded' });
+    vi.spyOn(win, 'showWarningMessage').mockImplementation(async (...[, opts]: any[]) => {
+      if (typeof opts === 'object') { await writeFile(file, 'newer\n'); return 'เขียนทับ'; } // modal ยืนยัน: ระหว่างนั้น save เพิ่ม
+      return 'เขียนทับ';
+    });
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(vi.mocked(transfer.forceUpload).mock.calls[0][2].toString()).toBe('newer\n');
+    expect(a.pending.has('a.txt')).toBe(false);
+  });
+
+  it('overwrite refuses an unsaved editor and keeps the file pending', async () => {
+    const a = makeApp();
+    conflict();
+    vi.spyOn(win, 'showWarningMessage').mockImplementation(async (...[, opts]: any[]) => {
+      if (typeof opts === 'object') { ws.textDocuments = [{ uri, isDirty: true }]; return 'เขียนทับ'; }
+      return 'เขียนทับ';
+    });
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(transfer.forceUpload).not.toHaveBeenCalled();
+    expect(a.pending.has('a.txt')).toBe(true);
   });
 });

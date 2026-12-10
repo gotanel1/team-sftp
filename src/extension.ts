@@ -12,7 +12,7 @@ import { ConnectOptions, Remote } from './remote';
 import { BaseStore } from './baseStore';
 import { fetchRemote, tryUpload } from './transfer';
 import { buildPlan, makeIgnore, pool, walkRemote } from './sync';
-import { App, downloadFlow, isDirty, readLocal, serial, uploadFlow, writeLocal } from './ui';
+import { App, downloadFlow, isDirty, readLocal, serial, uploadFlow, uploaded, writeLocal } from './ui';
 import { Watcher } from './watcher';
 import { RemoteTree } from './remoteExplorer';
 
@@ -126,8 +126,17 @@ export function activate(context: vscode.ExtensionContext) {
 
     vscode.commands.registerCommand('teamSftp.resolve', () =>
       run(async a => {
-        if (!a.pending.size) return vscode.window.showInformationMessage('ไม่มีไฟล์ที่ค้าง conflict');
-        for (const rel of [...a.pending]) await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true));
+        const rels = [...new Set([...a.pending, ...a.unsent])];
+        if (!rels.length) return vscode.window.showInformationMessage('ไม่มีไฟล์ที่ค้าง conflict หรือค้างอัปโหลด');
+        const failed: string[] = [];
+        for (const rel of rels) {
+          try {
+            await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true));
+          } catch (e: any) {
+            failed.push(`${rel}: ${e?.message ?? e}`); // ไฟล์เดียวพังไม่หยุดไฟล์อื่น
+          }
+        }
+        reportFailed(failed);
       }),
     ),
 
@@ -140,12 +149,8 @@ export function activate(context: vscode.ExtensionContext) {
         const uri = uriOf(rel);
         // rel มาจาก tree แต่คำสั่งนี้เรียกจากที่อื่นได้ ต้องอยู่ในโปรเจกต์และไม่ถูก ignore
         if (relOf(uri) !== rel || a.ignored(rel)) throw new Error(`เปิด ${rel} ไม่ได้`);
-        if (!(await readLocal(uri))) {
-          await serial(rel, async () => {
-            const remote = await fetchRemote(a.ctx, rel);
-            await writeLocal(a, rel, uri, remote.data, remote);
-          });
-        }
+        // คลิก = ดาวน์โหลด + สร้าง base เสมอ downloadFlow เตือนเองถ้าในเครื่องมีงานที่ยังไม่ได้อัปโหลด
+        await serial(rel, () => downloadFlow(a, rel, uri));
         await vscode.window.showTextDocument(uri);
       }),
     ),
@@ -201,14 +206,20 @@ async function createApp(context: vscode.ExtensionContext, root: string, cfgUri:
     secretKey,
     pending: new Set(),
     changed: new Set(),
+    unsent: new Set(),
     ignored: makeIgnore(cfg.ignore),
     ctx: { remote, bases: new BaseStore(path.join(storageDir, 'bases', sha1(Buffer.from(`${cfg.host}:${cfg.port}:${cfg.remotePath}`)))), user },
     refreshStatus() {
       const n = a.pending.size;
+      const u = a.unsent.size;
       const c = a.changed.size;
-      status.text = offline ? '$(debug-disconnect) SFTP ออฟไลน์' : n ? `$(warning) SFTP conflict ${n}` : c ? `$(warning) SFTP ${c}` : '$(cloud) SFTP';
+      status.text = offline ? '$(debug-disconnect) SFTP ออฟไลน์'
+        : n ? `$(warning) SFTP conflict ${n}`
+        : u ? `$(cloud-upload) SFTP ค้างอัปโหลด ${u}`
+        : c ? `$(warning) SFTP ${c}` : '$(cloud) SFTP';
       const lines = [
         ...(n ? ['ค้าง conflict (กดเพื่อจัดการ):', ...a.pending] : []),
+        ...(u ? ['ยังไม่ได้อัปโหลด (กดเพื่อลองใหม่):', ...a.unsent] : []),
         ...(c ? ['ถูกแก้บนเซิร์ฟเวอร์:', ...a.changed] : []),
       ];
       status.tooltip = lines.length ? lines.join('\n') : `${cfg.username}@${cfg.host} (${user})`;
@@ -260,18 +271,20 @@ async function syncFolder(a: App, uriOf: UriOf) {
   const conflicts: string[] = [];
   const conflict = (rel: string) => {
     conflicts.push(rel);
-    a.pending.add(rel); // ถ้าปิด VS Code หรือเลิกกลางทาง ยังเห็นใน status bar
+    a.pending.add(rel); // ถ้าเลิกกลางทางยังเห็นใน status bar (pending อยู่ในหน่วยความจำ ปิด VS Code แล้วหาย)
     a.refreshStatus();
   };
   const failed = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลัง sync' }, async p => {
     let done = 0;
     const tick = () => p.report({ message: `${++done}/${work}` });
     const up = await poolEach([...plan.upload, ...plan.conflict], tick, async rel => {
-      const local = await readFile(path.join(a.root, rel));
-      const r = !isBinary(local) && hasMarkers(local.toString('utf8')) ? undefined : await serial(rel, () => tryUpload(a.ctx, rel, local));
+      // อ่านไฟล์ในคิวของไฟล์นั้น: งาน save ที่รออยู่ก่อนอาจเปลี่ยนไฟล์ไปแล้ว
+      const r = await serial(rel, async () => {
+        const local = await readFile(path.join(a.root, rel));
+        return !isBinary(local) && hasMarkers(local.toString('utf8')) ? undefined : tryUpload(a.ctx, rel, local);
+      });
       if (r?.kind !== 'uploaded') return conflict(rel);
-      a.pending.delete(rel);
-      a.changed.delete(rel);
+      uploaded(a, rel);
     });
     const down = await poolEach(plan.download, tick, rel =>
       serial(rel, async () => {
