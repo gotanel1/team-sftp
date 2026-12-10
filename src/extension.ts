@@ -8,7 +8,8 @@ import { createHash } from 'node:crypto';
 import { parseConfig } from './config';
 import { sha1 } from './conflict';
 import { hasMarkers, isBinary } from './merge';
-import { ConnectOptions, Remote } from './remote';
+import { ConnectOptions, Remote, RemoteFs } from './remote';
+import { FtpRemote } from './ftpRemote';
 import { BaseStore } from './baseStore';
 import { fetchRemote, tryUpload } from './transfer';
 import { buildPlan, makeIgnore, pool, walkRemote } from './sync';
@@ -29,6 +30,8 @@ const TEMPLATE = `{
 
 type UriOf = (rel: string) => vscode.Uri;
 const ignoredMessage = (rel: string) => `${rel} อยู่ใน ignore ของ sftp.json (หรือเป็นไฟล์ของระบบ) อัปโหลด/ดาวน์โหลดไม่ได้`;
+const PLAIN_FTP_WARNING = 'FTP แบบไม่เข้ารหัส: รหัสผ่านและไฟล์ถูกส่งเป็นข้อความธรรมดา คนในเครือข่ายเดียวกันอ่านได้';
+let warnedPlainFtp = false; // เตือนครั้งเดียวต่อ session
 
 export function activate(context: vscode.ExtensionContext) {
   const folder = vscode.workspace.workspaceFolders?.[0]; // shortcut: รองรับ workspace folder แรกเท่านั้น
@@ -67,14 +70,19 @@ export function activate(context: vscode.ExtensionContext) {
   const run = (fn: (a: App) => Promise<unknown>) =>
     getApp().then(fn).catch(async (e: any) => {
       const msg = String(e?.message ?? e);
-      if (/All configured authentication methods failed/i.test(msg) && app) { await context.secrets.delete(app.secretKey); reset(); }
+      // รหัสผิด: ลืมรหัสที่เก็บไว้ ครั้งหน้าจะถามใหม่ (530 = FTP login ไม่ผ่าน ดูจาก code ไม่ใช่ข้อความ จึงไม่ไปตรงกับชื่อไฟล์)
+      if ((/All configured authentication methods failed/i.test(msg) || e?.code === 530) && app) { await context.secrets.delete(app.secretKey); reset(); }
       if (/verification failed|Host denied/i.test(msg)) {
         vscode.window.showErrorMessage('Team SFTP: host key ของเซิร์ฟเวอร์เปลี่ยน อาจมีคนดักข้อมูลอยู่ ถ้าตั้งใจเปลี่ยนเซิร์ฟเวอร์ ให้รัน "Team SFTP: Forget Host Key"');
         return;
       }
-      if (/Connection lost before handshake/i.test(msg)) {
+      if (app?.cfg.protocol === 'sftp' && /Connection lost before handshake/i.test(msg)) {
         // ต่อ TCP ได้แต่ปลายทางไม่ใช่ SSH เช่น พอร์ต 21 ของ FTP
-        vscode.window.showErrorMessage(`Team SFTP: พอร์ต ${app?.cfg.port ?? 'ที่ตั้งไว้'} ไม่ใช่ SSH/SFTP (พอร์ต 21 เป็นของ FTP) ลองตั้ง "port": 22 ใน sftp.json`);
+        vscode.window.showErrorMessage(`Team SFTP: พอร์ต ${app.cfg.port} ไม่ใช่ SSH/SFTP (พอร์ต 21 เป็นของ FTP) ลองตั้ง "port": 22 ใน sftp.json`);
+        return;
+      }
+      if (e?.tlsFailed) {
+        vscode.window.showErrorMessage(`Team SFTP: เซิร์ฟเวอร์อาจไม่รองรับ FTPS (${msg}) ถ้าจำเป็นต้องใช้ ลองตั้ง "secure": false ใน sftp.json แต่ ${PLAIN_FTP_WARNING}`);
         return;
       }
       vscode.window.showErrorMessage(`Team SFTP: ${msg}`);
@@ -176,33 +184,39 @@ export function deactivate() {}
 async function createApp(context: vscode.ExtensionContext, root: string, cfgUri: vscode.Uri, status: vscode.StatusBarItem): Promise<App> {
   const cfg = parseConfig(Buffer.from(await vscode.workspace.fs.readFile(cfgUri)).toString('utf8'));
   const secretKey = `teamSftp:${cfg.username}@${cfg.host}:${cfg.port}`;
-  const hostKeyId = `teamSftp.hostkey:${cfg.host}:${cfg.port}`;
-  let knownKey = context.globalState.get<string>(hostKeyId);
-  const opts: ConnectOptions = {
-    host: cfg.host,
-    port: cfg.port,
-    username: cfg.username,
-    // TOFU: จำ fingerprint ครั้งแรก ครั้งต่อไปต้องตรง
-    hostVerifier: (key: Buffer) => {
-      const fp = createHash('sha256').update(key).digest('base64');
-      if (!knownKey) { knownKey = fp; void context.globalState.update(hostKeyId, fp); }
-      return fp === knownKey;
-    },
-  };
-  if (cfg.privateKeyPath) {
-    opts.privateKey = await readFile(path.resolve(root, cfg.privateKeyPath.replace(/^~(?=$|[\\/])/, os.homedir())));
-  } else {
+  const password = async () => {
     let pw = await context.secrets.get(secretKey);
     if (!pw) {
-      pw = await vscode.window.showInputBox({ prompt: `รหัสผ่าน SFTP ของ ${cfg.username}@${cfg.host}`, password: true, ignoreFocusOut: true });
+      pw = await vscode.window.showInputBox({ prompt: `รหัสผ่าน ${cfg.protocol.toUpperCase()} ของ ${cfg.username}@${cfg.host}`, password: true, ignoreFocusOut: true });
       if (!pw) throw new Error('ยกเลิกการใส่รหัสผ่าน');
       await context.secrets.store(secretKey, pw);
     }
-    opts.password = pw;
+    return pw;
+  };
+
+  let remote: RemoteFs;
+  if (cfg.protocol === 'ftp') {
+    // key แยกจาก host key ของ SFTP แต่ขึ้นต้นเหมือนกัน Forget Host Key จึงลบให้ด้วย
+    const trust = trustOnFirstUse(context, `teamSftp.hostkey:ftps:${cfg.host}:${cfg.port}`);
+    remote = new FtpRemote({ host: cfg.host, port: cfg.port, username: cfg.username, password: await password(), secure: cfg.secure, certVerifier: trust }, cfg.remotePath);
+    if (!cfg.secure && !warnedPlainFtp) {
+      warnedPlainFtp = true;
+      vscode.window.showWarningMessage(`Team SFTP: ${PLAIN_FTP_WARNING} ถ้าเซิร์ฟเวอร์รองรับ ให้ตั้ง "secure": true ใน sftp.json`);
+    }
+  } else {
+    const trust = trustOnFirstUse(context, `teamSftp.hostkey:${cfg.host}:${cfg.port}`);
+    const opts: ConnectOptions = {
+      host: cfg.host,
+      port: cfg.port,
+      username: cfg.username,
+      hostVerifier: (key: Buffer) => trust(createHash('sha256').update(key).digest('base64')),
+    };
+    if (cfg.privateKeyPath) opts.privateKey = await readFile(path.resolve(root, cfg.privateKeyPath.replace(/^~(?=$|[\\/])/, os.homedir())));
+    else opts.password = await password();
+    remote = new Remote(opts, cfg.remotePath);
   }
 
   const storageDir = (context.storageUri ?? context.globalStorageUri).fsPath;
-  const remote = new Remote(opts, cfg.remotePath);
   const user = cfg.user ?? (await gitUser(root)) ?? os.userInfo().username;
   let offline = false;
   const a: App = {
@@ -235,6 +249,15 @@ async function createApp(context: vscode.ExtensionContext, root: string, cfgUri:
   remote.onOffline = v => { offline = v; a.refreshStatus(); };
   a.refreshStatus();
   return a;
+}
+
+/** TOFU: จำ fingerprint ครั้งแรก ครั้งต่อไปต้องตรง (host key ของ SSH และใบรับรองของ FTPS ใช้ร่วมกัน) */
+function trustOnFirstUse(context: vscode.ExtensionContext, id: string): (fingerprint: string) => boolean {
+  let known = context.globalState.get<string>(id);
+  return fp => {
+    if (!known) { known = fp; void context.globalState.update(id, fp); }
+    return fp === known;
+  };
 }
 
 async function gitUser(cwd: string): Promise<string | undefined> {
