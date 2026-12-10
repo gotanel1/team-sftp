@@ -6,7 +6,7 @@ const ok = { host: 'h', username: 'u', remotePath: '/var/www/' };
 describe('parseConfig', () => {
   it('ใส่ค่า default ให้', () => {
     expect(parseConfig(JSON.stringify(ok))).toEqual({
-      host: 'h', port: 22, username: 'u', remotePath: '/var/www', uploadOnSave: true,
+      protocol: 'sftp', secure: true, host: 'h', port: 22, username: 'u', remotePath: '/var/www', uploadOnSave: true,
       ignore: ['.vscode', '.git'], privateKeyPath: undefined, user: undefined,
     });
   });
@@ -21,7 +21,24 @@ describe('parseConfig', () => {
     expect(() => parseConfig(JSON.stringify({ ...ok, password: 'x' }))).toThrow(/password/);
   });
   it('ไม่รับ protocol อื่น', () => {
-    expect(() => parseConfig(JSON.stringify({ ...ok, protocol: 'ftp' }))).toThrow(/sftp/);
+    expect(() => parseConfig(JSON.stringify({ ...ok, protocol: 'ftps' }))).toThrow('sftp.json: "protocol" ต้องเป็น "sftp" หรือ "ftp"');
+  });
+  it('ftp: port default 21, secure default true (FTPS)', () => {
+    expect(parseConfig(JSON.stringify({ ...ok, protocol: 'ftp' }))).toMatchObject({ protocol: 'ftp', port: 21, secure: true });
+    expect(parseConfig(JSON.stringify({ ...ok, protocol: 'ftp', port: 2121, secure: false }))).toMatchObject({ port: 2121, secure: false });
+  });
+  it('secure ต้องเป็น boolean', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, protocol: 'ftp', secure: 'true' }))).toThrow(/sftp.json: "secure"/);
+  });
+  it('ftp ใช้ privateKeyPath ไม่ได้', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, protocol: 'ftp', privateKeyPath: '~/.ssh/id' }))).toThrow(/privateKeyPath/);
+  });
+  it('config ของ SFTP extension เดิมของทีมใช้ได้ทั้งไฟล์ (key ที่ไม่รู้จักถูกข้าม)', () => {
+    const team = { name: 'Example-Site', host: '203.0.113.10', protocol: 'ftp', port: 21, username: 'someone', remotePath: '/httpdocs', uploadOnSave: false, useTempFile: false, openSsh: false, downloadOnOpen: false };
+    expect(parseConfig(JSON.stringify(team, null, 2))).toEqual({
+      protocol: 'ftp', secure: true, host: '203.0.113.10', port: 21, username: 'someone', remotePath: '/httpdocs', uploadOnSave: false,
+      ignore: ['.vscode', '.git'], privateKeyPath: undefined, user: undefined,
+    });
   });
   it('JSON ผิด', () => expect(() => parseConfig('{')).toThrow(/JSON/));
   it('ignore ต้องเป็น array ของ string', () => {
