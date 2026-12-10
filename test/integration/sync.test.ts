@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildPlan, makeIgnore } from '../../src/sync';
 import { tryUpload } from '../../src/transfer';
-import { enabled, makeUser, newRoot } from './helpers';
+import { enabled, makeUser, newRoot, protocols } from './helpers';
 
-describe.skipIf(!enabled)('buildPlan', () => {
+describe.skipIf(!enabled).each(protocols)('buildPlan (%s)', p => {
   it('แยกไฟล์ที่ต้อง upload / download', async () => {
     const root = newRoot();
-    const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
+    const A = await makeUser(p, root, 'A'), B = await makeUser(p, root, 'B');
     await tryUpload(A, 'from-a.txt', Buffer.from('a'));
     const dir = await mkdtemp(join(tmpdir(), 'plan-'));
     await writeFile(join(dir, 'from-b.txt'), 'b');

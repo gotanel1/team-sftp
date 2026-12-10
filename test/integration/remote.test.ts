@@ -1,10 +1,9 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { Remote } from '../../src/remote';
 import { metaRel, readMeta, writeMeta } from '../../src/meta';
-import { enabled, opts, newRoot } from './helpers';
+import { enabled, newRoot, newRemote, protocols, authError } from './helpers';
 
-describe.skipIf(!enabled)('Remote', () => {
-  const r = new Remote(opts, newRoot());
+describe.skipIf(!enabled).each(protocols)('Remote (%s)', p => {
+  const r = newRemote(p, newRoot());
   afterAll(() => r.end());
 
   it('stat ไฟล์ที่ไม่มี → undefined', async () => {
@@ -36,7 +35,7 @@ describe.skipIf(!enabled)('Remote', () => {
     expect(await readMeta(r, 'c.txt')).toBeUndefined();
   });
   it('รหัสผ่านผิด → error ทันที ไม่ retry', async () => {
-    const bad = new Remote({ ...opts, password: 'wrong' }, '/upload');
-    await expect(bad.stat('x')).rejects.toThrow(/authentication/i);
+    const bad = newRemote(p, '/upload', 'wrong');
+    await expect(bad.stat('x')).rejects.toThrow(authError[p]);
   });
 });
