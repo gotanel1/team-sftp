@@ -132,6 +132,14 @@ describe('Remote.putAtomic', () => {
     expect(clients).toHaveLength(1);
   });
 
+  it('ย้ายของเดิมออกแล้วสายหลุด → error บอกชื่อ bak และไม่ retry', async () => {
+    const { r, clients, sleep } = setup({ ...base, posixRename: noPosix, rename: async (from: string) => { if (from === '/root/a.txt') throw err('rename: Unexpected close event'); } });
+    const e = await r.putAtomic('a.txt', Buffer.from('x'), async () => {}).catch(x => x);
+    expect(e.message).toContain(clients[0].rename.mock.calls[0][1]);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(clients).toHaveLength(1);
+  });
+
   it('put ล้ม → พยายามลบ tmp', async () => {
     const { r, clients } = setup({ ...base, put: async () => { throw err('put: Permission denied'); } });
     await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Permission denied');
