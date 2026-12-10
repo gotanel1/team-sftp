@@ -16,7 +16,7 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 - **Sync Folder.** Compares the whole project with the server, shows a summary (upload / download / conflict) before it starts, and handles conflicts one by one. Deletions are listed but never synced.
 - **Download Folder.** Use it once when you start, so every file has a sync base.
 - **Watcher.** While a file is open, you get a notification if it changes on the server.
-- **Remote Explorer.** Browse the server in the Explorer sidebar under **Remote (SFTP)**.
+- **Remote Explorer.** Browse the server from the **Team SFTP** icon in the Activity Bar, like the old SFTP extension. Click a file to open it.
 - **Status bar.** Shows when you're offline, have conflicts, files changed on the server, or saves that didn't upload. Click it to resolve.
 
 ## Requirements

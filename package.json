@@ -49,10 +49,10 @@
       }
     ],
     "views": {
-      "explorer": [
+      "teamSftp": [
         {
           "id": "teamSftp.remote",
-          "name": "Remote (SFTP)"
+          "name": "Remote Explorer"
         }
       ]
     },
@@ -62,6 +62,15 @@
           "command": "teamSftp.refresh",
           "when": "view == teamSftp.remote",
           "group": "navigation"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "teamSftp",
+          "title": "Team SFTP",
+          "icon": "media/remote.svg"
         }
       ]
     }
