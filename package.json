@@ -75,6 +75,7 @@
     "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
   },
   "dependencies": {
+    "basic-ftp": "^6.2.6",
     "minimatch": "^11.0.12",
     "node-diff3": "^4.0.0",
     "ssh2-sftp-client": "^13.0.1"
