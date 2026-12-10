@@ -24,6 +24,20 @@ exports.run = async () => {
     for (let i = 0; i < 50 && !(await c.exists(remote)); i++) await new Promise(r => setTimeout(r, 200));
     assert.strictEqual((await c.get(remote)).toString(), 'hello world');
     console.log(`smoke: uploaded ${remote} on save`);
+    // คลิกขวา Upload ที่โฟลเดอร์: ส่ง Uri ของโฟลเดอร์มาเหมือน Explorer
+    const dir = path.join(folder, `smoke-dir-${Date.now()}`);
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'A');
+    fs.writeFileSync(path.join(dir, 'sub', 'b.txt'), 'B');
+    try {
+      await vscode.commands.executeCommand('teamSftp.upload', vscode.Uri.file(dir));
+      const rdir = `/upload/smoke/${path.basename(dir)}`;
+      assert.strictEqual((await c.get(`${rdir}/a.txt`)).toString(), 'A');
+      assert.strictEqual((await c.get(`${rdir}/sub/b.txt`)).toString(), 'B');
+      console.log(`smoke: uploaded folder ${rdir} from the context menu command`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   } finally {
     await c.end();
     fs.rmSync(file, { force: true });

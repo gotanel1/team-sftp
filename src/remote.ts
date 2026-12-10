@@ -178,6 +178,7 @@ export class Remote implements RemoteFs {
   }
 
   private async ensureDir(c: SftpClient, dir: string) {
-    if (!(await c.exists(dir))) await c.mkdir(dir, true);
+    const ensure = async () => { if (!(await c.exists(dir))) await c.mkdir(dir, true); };
+    await ensure().catch(ensure); // งานอื่นใน pool อาจสร้างโฟลเดอร์ระดับเดียวกันพร้อมกัน: ลองอีกรอบหลังมันสร้างเสร็จ
   }
 }

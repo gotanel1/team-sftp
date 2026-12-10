@@ -17,6 +17,7 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 - **Download Folder.** Use it once when you start, so every file has a sync base.
 - **Watcher.** While a file is open, you get a notification if it changes on the server.
 - **Remote Explorer.** Browse the server from the **Team SFTP** icon in the Activity Bar, like the old SFTP extension. Click a file to open it.
+- **Right-click Upload / Download.** Right-click files or folders in the Explorer or the Remote Explorer (multi-select works). Uploads go through the conflict check; a folder download asks first and skips files you haven't saved.
 - **Status bar.** Shows when you're offline, have conflicts, files changed on the server, or saves that didn't upload. Click it to resolve.
 
 ## Requirements
@@ -82,8 +83,8 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 | Command | What it does |
 |---|---|
 | Team SFTP: Config | Create or open `.vscode/sftp.json` |
-| Team SFTP: Upload File | Upload the current file, with the conflict check |
-| Team SFTP: Download File | Download the current file (asks first if you have work that isn't uploaded) |
+| Team SFTP: Upload | Upload the current file, or the files and folders you right-clicked, with the conflict check |
+| Team SFTP: Download | Download the current file, or the files and folders you right-clicked (asks first if you have work that isn't uploaded) |
 | Team SFTP: Sync Folder | Two-way sync of the whole project |
 | Team SFTP: Download Folder | Download every file and create sync bases |
 | Team SFTP: Resolve Conflicts | Go through files with conflicts or failed uploads |

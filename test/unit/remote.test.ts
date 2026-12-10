@@ -140,6 +140,12 @@ describe('Remote.putAtomic', () => {
     expect(clients).toHaveLength(1);
   });
 
+  it('งานอื่นสร้างโฟลเดอร์เดียวกันพร้อมกัน (mkdir ชน) → ลองอีกรอบแล้วอัปโหลดต่อได้', async () => {
+    let made = false;
+    const { r } = setup({ ...base, exists: async () => (made ? 'd' : false), mkdir: async () => { if (!made) { made = true; throw err('mkdir: Failure'); } }, posixRename: async () => '' });
+    await expect(r.putAtomic('d/sub/a.txt', Buffer.from('x'), async () => {})).resolves.toBeDefined();
+  });
+
   it('put ล้ม → พยายามลบ tmp', async () => {
     const { r, clients } = setup({ ...base, put: async () => { throw err('put: Permission denied'); } });
     await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Permission denied');

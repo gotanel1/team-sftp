@@ -12,7 +12,7 @@ import { ConnectOptions, Remote, RemoteFs } from './remote';
 import { FtpRemote } from './ftpRemote';
 import { BaseStore } from './baseStore';
 import { fetchRemote, tryUpload } from './transfer';
-import { buildPlan, makeIgnore, pool, walkRemote } from './sync';
+import { buildPlan, makeIgnore, pool, walkLocal, walkRemote } from './sync';
 import { App, downloadFlow, isDirty, readLocal, serial, uploadFlow, uploaded, writeLocal } from './ui';
 import { Watcher } from './watcher';
 import { RemoteTree } from './remoteExplorer';
@@ -95,6 +95,22 @@ export function activate(context: vscode.ExtensionContext) {
     return [rel, doc];
   };
 
+  // อาร์กิวเมนต์จากเมนูคลิกขวา: Explorer ส่ง (uri, uris ที่เลือกไว้) ส่วน Remote Explorer ส่งรายการของ tree
+  const targetsOf = async (arg: unknown, all: unknown): Promise<{ rel: string; isDir: boolean }[]> => {
+    const out: { rel: string; isDir: boolean }[] = [];
+    for (const x of Array.isArray(all) && all.length ? all : [arg]) {
+      if (x instanceof vscode.Uri) {
+        const rel = x.scheme === 'file' && path.relative(root, x.fsPath) === '' ? '' : relOf(x); // '' = ทั้งโปรเจกต์
+        if (rel === undefined) continue;
+        out.push({ rel, isDir: rel === '' || ((await vscode.workspace.fs.stat(x)).type & vscode.FileType.Directory) !== 0 });
+      } else if (typeof (x as any)?.rel === 'string' && relOf(uriOf((x as any).rel)) === (x as any).rel) {
+        out.push({ rel: (x as any).rel, isDir: !!(x as any).isDir }); // ชื่อจากเซิร์ฟเวอร์: ต้องอยู่ในโปรเจกต์
+      }
+    }
+    return out;
+  };
+
+  void vscode.commands.executeCommand('setContext', 'teamSftp.active', true); // ให้เมนูคลิกขวาโผล่เฉพาะโปรเจกต์ที่มี sftp.json
   const tree = new RemoteTree(getApp);
   const watcher = new Watcher(() => app, relOf, uriOf);
 
@@ -116,7 +132,16 @@ export function activate(context: vscode.ExtensionContext) {
       await vscode.window.showTextDocument(cfgUri);
     }),
 
-    vscode.commands.registerCommand('teamSftp.upload', async () => {
+    vscode.commands.registerCommand('teamSftp.upload', async (arg?: unknown, all?: unknown) => {
+      if (arg) return run(async a => {
+        const rels: string[] = [];
+        for (const t of await targetsOf(arg, all)) {
+          if (!t.isDir) { if (a.ignored(t.rel)) throw new Error(ignoredMessage(t.rel)); rels.push(t.rel); }
+          else rels.push(...(await walkLocal(root, a.ignored, t.rel))); // walkLocal ข้ามไฟล์ใน ignore ให้แล้ว
+        }
+        await uploadMany(a, [...new Set(rels)], uriOf);
+        tree.refresh();
+      });
       const cur = activeRel();
       if (!cur) return;
       const [rel, doc] = cur;
@@ -129,7 +154,15 @@ export function activate(context: vscode.ExtensionContext) {
       });
     }),
 
-    vscode.commands.registerCommand('teamSftp.download', async () => {
+    vscode.commands.registerCommand('teamSftp.download', async (arg?: unknown, all?: unknown) => {
+      if (arg) return run(async a => {
+        for (const t of await targetsOf(arg, all)) {
+          if (t.isDir) await downloadFolder(a, uriOf, t.rel);
+          else if (a.ignored(t.rel)) throw new Error(ignoredMessage(t.rel));
+          else await serial(t.rel, () => downloadFlow(a, t.rel, uriOf(t.rel)));
+        }
+        tree.refresh();
+      });
       const cur = activeRel();
       if (cur) await run(async a => {
         if (a.ignored(cur[0])) throw new Error(ignoredMessage(cur[0]));
@@ -288,6 +321,37 @@ function reportFailed(failed: string[]) {
   vscode.window.showWarningMessage(`Team SFTP: ข้าม/ไม่สำเร็จ ${failed.length} ไฟล์`, { modal: true, detail: failed.slice(0, 20).join('\n') });
 }
 
+/** อัปโหลดหลายไฟล์ผ่าน tryUpload (ตรวจ conflict) ไฟล์ที่ชนส่งให้ conflict() ไว้ถามทีละไฟล์ทีหลัง */
+function uploadPool(a: App, rels: string[], tick: () => void, conflict: (rel: string) => void) {
+  return poolEach(rels, tick, async rel => {
+    // อ่านไฟล์ในคิวของไฟล์นั้น: งาน save ที่รออยู่ก่อนอาจเปลี่ยนไฟล์ไปแล้ว
+    const r = await serial(rel, async () => {
+      const local = await readFile(path.join(a.root, rel));
+      return !isBinary(local) && hasMarkers(local.toString('utf8')) ? undefined : tryUpload(a.ctx, rel, local);
+    });
+    if (r?.kind !== 'uploaded') return conflict(rel);
+    uploaded(a, rel);
+  });
+}
+
+/** Upload จากเมนูคลิกขวา: อัปโหลดทั้งหมดที่ไม่ชน แล้วค่อยถามไฟล์ที่ชนทีละไฟล์ */
+async function uploadMany(a: App, rels: string[], uriOf: UriOf) {
+  if (!rels.length) return vscode.window.showInformationMessage('ไม่มีไฟล์ให้อัปโหลด (ไฟล์ในโฟลเดอร์อยู่ใน ignore หมด)');
+  const conflicts: string[] = [];
+  const failed = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Team SFTP: กำลังอัปโหลด' }, p => {
+    let done = 0;
+    return uploadPool(a, rels, () => p.report({ message: `${++done}/${rels.length}` }), rel => {
+      conflicts.push(rel);
+      a.pending.add(rel);
+      a.refreshStatus();
+    });
+  });
+  a.refreshStatus();
+  vscode.window.setStatusBarMessage(`Team SFTP: อัปโหลด ${rels.length - conflicts.length - failed.length}/${rels.length} ไฟล์`, 5000);
+  reportFailed(failed);
+  for (const rel of conflicts) await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true));
+}
+
 async function syncFolder(a: App, uriOf: UriOf) {
   const progress = { location: vscode.ProgressLocation.Notification };
   const plan = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังเทียบไฟล์…' }, () => buildPlan(a.ctx, a.root, a.ignored));
@@ -306,15 +370,7 @@ async function syncFolder(a: App, uriOf: UriOf) {
   const failed = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลัง sync' }, async p => {
     let done = 0;
     const tick = () => p.report({ message: `${++done}/${work}` });
-    const up = await poolEach([...plan.upload, ...plan.conflict], tick, async rel => {
-      // อ่านไฟล์ในคิวของไฟล์นั้น: งาน save ที่รออยู่ก่อนอาจเปลี่ยนไฟล์ไปแล้ว
-      const r = await serial(rel, async () => {
-        const local = await readFile(path.join(a.root, rel));
-        return !isBinary(local) && hasMarkers(local.toString('utf8')) ? undefined : tryUpload(a.ctx, rel, local);
-      });
-      if (r?.kind !== 'uploaded') return conflict(rel);
-      uploaded(a, rel);
-    });
+    const up = await uploadPool(a, [...plan.upload, ...plan.conflict], tick, conflict);
     const down = await poolEach(plan.download, tick, rel =>
       serial(rel, async () => {
         const uri = uriOf(rel);
@@ -332,15 +388,15 @@ async function syncFolder(a: App, uriOf: UriOf) {
   for (const rel of conflicts) await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true)); // ที่ไม่ได้จัดการยังค้างใน pending
 }
 
-async function downloadFolder(a: App, uriOf: UriOf) {
+async function downloadFolder(a: App, uriOf: UriOf, dir = '') {
   const progress = { location: vscode.ProgressLocation.Notification };
-  const all = [...(await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังอ่านรายการไฟล์…' }, () => walkRemote(a.ctx.remote, a.ignored))).keys()];
+  const all = [...(await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังอ่านรายการไฟล์…' }, () => walkRemote(a.ctx.remote, a.ignored, dir))).keys()];
   const skipped = new Set(all.filter(rel => a.pending.has(rel) || isDirty(uriOf(rel))));
   const files = all.filter(rel => !skipped.has(rel));
   const skipNote = skipped.size ? `\n\nข้าม ${skipped.size} ไฟล์ที่ยังไม่ได้ save หรือค้าง conflict:\n${[...skipped].slice(0, 20).join('\n')}` : '';
   const ok = await vscode.window.showWarningMessage(
-    `ดาวน์โหลด ${files.length} ไฟล์จากเซิร์ฟเวอร์?`,
-    { modal: true, detail: `ไฟล์ในเครื่องที่ชื่อซ้ำจะถูกเขียนทับด้วยของบนเซิร์ฟเวอร์ ใช้ตอนเริ่มใช้งานครั้งแรกเพื่อสร้าง base${skipNote}` },
+    `ดาวน์โหลด ${files.length} ไฟล์${dir ? ` ใน ${dir}` : ''} จากเซิร์ฟเวอร์?`,
+    { modal: true, detail: `ไฟล์ในเครื่องที่ชื่อซ้ำจะถูกเขียนทับด้วยของบนเซิร์ฟเวอร์ ดาวน์โหลดแล้วจะได้ base ของทุกไฟล์${skipNote}` },
     'ดาวน์โหลด',
   );
   if (ok !== 'ดาวน์โหลด') return;

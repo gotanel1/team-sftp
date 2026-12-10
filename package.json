@@ -20,11 +20,11 @@
       },
       {
         "command": "teamSftp.upload",
-        "title": "Team SFTP: Upload File"
+        "title": "Team SFTP: Upload"
       },
       {
         "command": "teamSftp.download",
-        "title": "Team SFTP: Download File"
+        "title": "Team SFTP: Download"
       },
       {
         "command": "teamSftp.syncFolder",
@@ -62,6 +62,30 @@
           "command": "teamSftp.refresh",
           "when": "view == teamSftp.remote",
           "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "teamSftp.upload",
+          "when": "teamSftp.active",
+          "group": "teamSftp@1"
+        },
+        {
+          "command": "teamSftp.download",
+          "when": "teamSftp.active",
+          "group": "teamSftp@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "teamSftp.download",
+          "when": "view == teamSftp.remote",
+          "group": "teamSftp@1"
+        },
+        {
+          "command": "teamSftp.upload",
+          "when": "view == teamSftp.remote",
+          "group": "teamSftp@2"
         }
       ]
     },
