@@ -10,12 +10,12 @@ const isMeta = (m: any): m is Meta =>
   typeof m?.hash === 'string' && typeof m.user === 'string' && Number.isFinite(m.time);
 
 export async function readMeta(remote: Remote, rel: string): Promise<Meta | undefined> {
-  if (!(await remote.stat(metaRel(rel)))) return undefined;
   try {
     const m = JSON.parse((await remote.get(metaRel(rel))).toString('utf8'));
     return isMeta(m) ? m : undefined;
-  } catch (e) {
+  } catch (e: any) {
     if (e instanceof SyntaxError) return undefined; // meta เสีย ถือว่าไม่มี
+    if (e?.code === 2 || e?.code === 'ENOENT') return undefined; // ยังไม่มี meta (2 = SFTP NO_SUCH_FILE)
     throw e;
   }
 }

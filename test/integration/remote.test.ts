@@ -20,7 +20,7 @@ describe.skipIf(!enabled)('Remote', () => {
     await r.putAtomic('c.txt', Buffer.from('old'), async () => {});
     await expect(r.putAtomic('c.txt', Buffer.from('new'), async () => { throw new Error('stop'); })).rejects.toThrow('stop');
     expect((await r.get('c.txt')).toString()).toBe('old');
-    expect((await r.list('')).filter(e => e.rel.endsWith('.tmp'))).toEqual([]);
+    expect((await r.list('')).filter(e => e.rel.endsWith('.sftp-tmp'))).toEqual([]);
   });
   it('list บอกไฟล์และโฟลเดอร์', async () => {
     const names = (await r.list('')).map(e => `${e.rel}:${e.isDir}`);

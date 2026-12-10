@@ -31,6 +31,7 @@ describe('makeIgnore', () => {
   it('glob', () => expect(ig('x/y.log')).toBe(true));
   it('ไฟล์ปกติ', () => expect(ig('src/a.ts')).toBe(false));
   it('.sftp-meta ถูกข้ามเสมอ', () => expect(makeIgnore([])('.sftp-meta')).toBe(true));
+  it('ไฟล์ .sftp-tmp ที่ค้างจากการอัปโหลดถูกข้ามเสมอ', () => expect(makeIgnore([])('src/a.ts.1a2b3c4d.sftp-tmp')).toBe(true));
 });
 
 describe('pool / walkLocal', () => {

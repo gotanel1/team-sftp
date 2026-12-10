@@ -14,35 +14,59 @@ export interface ConnectOptions {
 
 export interface RemoteEntry { rel: string; isDir: boolean; stat: FileStat }
 
-const RETRYABLE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTCONN|EPIPE|No SFTP connection|Not connected|connection lost|ended/i;
+export const TMP_EXT = '.sftp-tmp';
+
+const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCONN', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ERR_NOT_CONNECTED']);
+// ข้อความ connection หลุดของ ssh2-sftp-client/ssh2 ซึ่งขึ้นต้นหลัง "name: " เสมอ จึงไม่ไปตรงกับชื่อไฟล์ใน path
+const RETRY_TEXT = /(^|: )(No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b/i;
+const isRetryable = (e: any) => RETRY_CODES.has(e?.code) || RETRY_TEXT.test(String(e?.message ?? e));
+
+// ชื่อจากเซิร์ฟเวอร์เชื่อไม่ได้: ห้ามมีตัวแบ่ง path หรือชี้ขึ้นไปนอกโฟลเดอร์
+const safeName = (n: string) => n !== '' && n !== '.' && n !== '..' && !/[/\\]/.test(n);
 
 export class Remote {
-  private client?: SftpClient;
+  private conn?: Promise<SftpClient>;
   onOffline?: (offline: boolean) => void;
 
-  constructor(private opts: ConnectOptions, private root: string, private sleep = (ms: number) => new Promise(r => setTimeout(r, ms))) {}
+  constructor(
+    private opts: ConnectOptions,
+    private root: string,
+    private sleep = (ms: number) => new Promise(r => setTimeout(r, ms)),
+    private newClient = () => new SftpClient(),
+  ) {}
 
   abs(rel: string) {
     return posix.join(this.root, rel);
   }
 
+  /** ทุกคนที่เรียกพร้อมกันรอ connection เดียวกัน */
+  private connect(): Promise<SftpClient> {
+    if (!this.conn) {
+      const c = this.newClient();
+      const p = c.connect({ ...this.opts, readyTimeout: 10_000 }).then(() => c);
+      c.on('close', () => { if (this.conn === p) this.conn = undefined; });
+      this.conn = p;
+    }
+    return this.conn;
+  }
+
   private async run<T>(fn: (c: SftpClient) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
+      const conn = this.connect();
+      let c: SftpClient | undefined;
       try {
-        if (!this.client) {
-          const c = new SftpClient();
-          await c.connect({ ...this.opts, readyTimeout: 10_000 });
-          c.on('close', () => { if (this.client === c) this.client = undefined; });
-          this.client = c;
-        }
-        const result = await fn(this.client);
+        c = await conn;
+        const result = await fn(c);
         this.onOffline?.(false);
         return result;
-      } catch (e: any) {
-        const retryable = RETRYABLE.test(`${e?.code ?? ''} ${e?.message ?? e}`);
+      } catch (e) {
+        const retryable = isRetryable(e);
+        // connection ใช้ไม่ได้ (หลุด หรือ connect ไม่สำเร็จ): ทิ้งเฉพาะตัวที่ call นี้ใช้
+        if (retryable || !c) {
+          if (this.conn === conn) this.conn = undefined;
+          await c?.end().catch(() => {});
+        }
         if (!retryable) throw e;
-        await this.client?.end().catch(() => {});
-        this.client = undefined;
         if (attempt >= 3) { this.onOffline?.(true); throw e; }
         await this.sleep(1000 * 2 ** attempt);
       }
@@ -51,9 +75,12 @@ export class Remote {
 
   stat(rel: string): Promise<FileStat | undefined> {
     return this.run(async c => {
-      if ((await c.exists(this.abs(rel))) !== '-') return undefined;
-      const s = await c.stat(this.abs(rel));
-      return { mtime: s.modifyTime, size: s.size };
+      const s = await c.stat(this.abs(rel)).catch((e: any) => {
+        if (e?.code === 'ENOENT') return undefined;
+        throw e;
+      });
+      // stat ตาม symlink: link ไปหาไฟล์นับเป็นไฟล์ โฟลเดอร์ไม่นับ
+      return s?.isFile ? { mtime: s.modifyTime, size: s.size } : undefined;
     });
   }
 
@@ -61,19 +88,21 @@ export class Remote {
     return this.run(async c => (await c.get(this.abs(rel))) as Buffer);
   }
 
-  /** อัปโหลดเป็น .tmp ก่อน เรียก beforeRename (โยน error เพื่อยกเลิก) แล้วค่อย rename ทับ */
+  /** อัปโหลดเป็น .sftp-tmp ก่อน เรียก beforeRename (โยน error เพื่อยกเลิก) แล้วค่อย rename ทับ */
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat> {
     const dst = this.abs(rel);
-    const tmp = `${dst}.${randomBytes(4).toString('hex')}.tmp`;
+    const tmp = `${dst}.${randomBytes(4).toString('hex')}${TMP_EXT}`;
     return this.run(async c => {
       await this.ensureDir(c, posix.dirname(dst));
-      await c.put(data, tmp);
       try {
+        await c.put(data, tmp);
         await beforeRename();
         try {
           await c.posixRename(tmp, dst);
-        } catch {
-          // เซิร์ฟเวอร์ที่ไม่มี posix-rename: ลบของเดิมก่อนแล้ว rename
+        } catch (e: any) {
+          // เฉพาะเซิร์ฟเวอร์ที่ไม่มี posix-rename: ลบของเดิมก่อนแล้ว rename
+          // error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามลบไฟล์จริง
+          if (!/does not support/i.test(String(e?.message))) throw e;
           await c.delete(dst, true);
           await c.rename(tmp, dst);
         }
@@ -100,14 +129,15 @@ export class Remote {
   list(relDir: string): Promise<RemoteEntry[]> {
     return this.run(async c =>
       (await c.list(this.abs(relDir)))
-        .filter(e => e.type === 'd' || e.type === '-')
+        .filter(e => (e.type === 'd' || e.type === '-') && safeName(e.name))
         .map(e => ({ rel: posix.join(relDir, e.name), isDir: e.type === 'd', stat: { mtime: e.modifyTime, size: e.size } })),
     );
   }
 
   async end(): Promise<void> {
-    const c = this.client;
-    this.client = undefined;
+    const conn = this.conn;
+    this.conn = undefined;
+    const c = await conn?.catch(() => undefined);
     await c?.end().catch(() => {});
   }
 

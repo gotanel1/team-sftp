@@ -1,0 +1,111 @@
+import { describe, it, expect, vi } from 'vitest';
+import { Remote } from '../../src/remote';
+
+const opts = { host: 'h', port: 22, username: 'u' };
+const err = (message: string, code?: string) => Object.assign(new Error(message), { code });
+
+/** สร้าง Remote ที่ใช้ client ปลอม; methods คือ method ของ client ที่ test ต้องการ */
+function setup(methods: Record<string, (...a: any[]) => any> = {}, tweak?: (c: any, i: number) => void) {
+  const clients: any[] = [];
+  const sleep = vi.fn(async () => {});
+  const r = new Remote(opts, '/root', sleep, () => {
+    const c: any = {
+      connect: vi.fn(async () => { await new Promise(res => setTimeout(res, 5)); }),
+      on: vi.fn(),
+      end: vi.fn(async () => true),
+      ...Object.fromEntries(Object.entries(methods).map(([k, f]) => [k, vi.fn(f)])),
+    };
+    tweak?.(c, clients.length);
+    clients.push(c);
+    return c;
+  });
+  return { r, clients, sleep };
+}
+
+describe('Remote.run', () => {
+  it('error ของ connection → retry แล้วสำเร็จ และปิด client ที่เสีย', async () => {
+    let calls = 0;
+    const { r, clients, sleep } = setup({ stat: async () => { if (calls++ === 0) throw err('boom', 'ECONNRESET'); return { isFile: true, modifyTime: 1000, size: 3 }; } });
+    expect(await r.stat('a')).toEqual({ mtime: 1000, size: 3 });
+    expect(clients).toHaveLength(2);
+    expect(clients[0].end).toHaveBeenCalled();
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('error อื่น → โยนทันที ไม่ retry และไม่ทิ้ง connection', async () => {
+    const { r, clients, sleep } = setup({ stat: async () => { throw err('stat: Permission denied /upload/appended.log'); } });
+    await expect(r.stat('a')).rejects.toThrow('Permission denied');
+    await expect(r.stat('a')).rejects.toThrow('Permission denied');
+    expect(clients).toHaveLength(1);
+    expect(clients[0].end).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('connect ล้มแบบไม่ retry (รหัสผิด) → ครั้งต่อไปต่อใหม่ ไม่ค้าง error เดิม', async () => {
+    const { r, clients } = setup({ stat: async () => { throw err('_xstat: No such file: /root/a', 'ENOENT'); } }, (c, i) => {
+      if (i === 0) c.connect = vi.fn(async () => { throw err('All configured authentication methods failed'); });
+    });
+    await expect(r.stat('a')).rejects.toThrow(/authentication/);
+    expect(await r.stat('a')).toBeUndefined();
+    expect(clients).toHaveLength(2);
+  });
+
+  it('retry ครบ 3 ครั้งแล้วยอมแพ้ และแจ้ง offline', async () => {
+    const { r, clients, sleep } = setup({ stat: async () => { throw err('list: Unexpected close event'); } });
+    const offline = vi.fn();
+    r.onOffline = offline;
+    await expect(r.stat('a')).rejects.toThrow('Unexpected close event');
+    expect(clients).toHaveLength(4);
+    expect(sleep).toHaveBeenCalledTimes(3);
+    expect(offline).toHaveBeenCalledWith(true);
+  });
+
+  it('เรียกพร้อมกันหลายครั้ง → ต่อ connection เดียว', async () => {
+    const { r, clients } = setup({ stat: async () => ({ isFile: true, modifyTime: 0, size: 0 }) });
+    await Promise.all([r.stat('a'), r.stat('b'), r.stat('c'), r.stat('d')]);
+    expect(clients).toHaveLength(1);
+    expect(clients[0].connect).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Remote.stat', () => {
+  it('symlink ไปหาไฟล์ นับเป็นไฟล์ (stat ตาม link) แต่โฟลเดอร์ไม่นับ', async () => {
+    const { r } = setup({ stat: async (p: string) => ({ isFile: p.endsWith('link'), modifyTime: 2000, size: 1 }) });
+    expect(await r.stat('link')).toEqual({ mtime: 2000, size: 1 });
+    expect(await r.stat('dir')).toBeUndefined();
+  });
+});
+
+describe('Remote.putAtomic', () => {
+  const base = { exists: async () => 'd', put: async () => '', stat: async () => ({ isFile: true, modifyTime: 0, size: 1 }), delete: async () => '', rename: async () => '' };
+
+  it('posixRename ล้มเพราะเหตุอื่น → ไม่ลบไฟล์จริง โยน error และลบ tmp', async () => {
+    const { r, clients } = setup({ ...base, posixRename: async () => { throw err('posixRename: Permission denied'); } });
+    await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Permission denied');
+    const deleted = clients[0].delete.mock.calls.map((c: any[]) => c[0]);
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]).toMatch(/^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/);
+    expect(clients[0].rename).not.toHaveBeenCalled();
+  });
+
+  it('เซิร์ฟเวอร์ไม่มี posix-rename → ลบของเดิมแล้ว rename', async () => {
+    const { r, clients } = setup({ ...base, posixRename: async () => { throw err('posixRename: Server does not support this extended request'); } });
+    await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
+    expect(clients[0].delete).toHaveBeenCalledWith('/root/a.txt', true);
+    expect(clients[0].rename).toHaveBeenCalled();
+  });
+
+  it('put ล้ม → พยายามลบ tmp', async () => {
+    const { r, clients } = setup({ ...base, put: async () => { throw err('put: Permission denied'); } });
+    await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Permission denied');
+    expect(clients[0].delete.mock.calls[0][0]).toMatch(/\.sftp-tmp$/);
+  });
+});
+
+describe('Remote.list', () => {
+  it('ทิ้งชื่อที่ไม่ปลอดภัยจากเซิร์ฟเวอร์', async () => {
+    const e = (name: string, type = '-') => ({ name, type, size: 1, modifyTime: 0 });
+    const { r } = setup({ list: async () => [e(''), e('.', 'd'), e('..', 'd'), e('a/b'), e('a\\b'), e('ok.txt'), e('d', 'd'), e('ln', 'l')] });
+    expect((await r.list('x')).map(x => x.rel)).toEqual(['x/ok.txt', 'x/d']);
+  });
+});

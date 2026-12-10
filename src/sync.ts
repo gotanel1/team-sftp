@@ -3,7 +3,7 @@ import { join, posix } from 'node:path';
 import { minimatch } from 'minimatch';
 import { Base, FileStat, Meta, isRemoteChanged, sha1 } from './conflict';
 import { META_DIR } from './meta';
-import type { Remote } from './remote';
+import { TMP_EXT, type Remote } from './remote';
 import type { Ctx } from './transfer';
 
 export type Action = 'upload' | 'download' | 'conflict' | 'deleted' | 'skip';
@@ -23,7 +23,7 @@ export function classify({ local, remote, base, meta }: Entry): Action {
 }
 
 export function makeIgnore(patterns: string[]): (rel: string) => boolean {
-  const all = [META_DIR, ...patterns].map(p => p.replace(/\/+$/, ''));
+  const all = [META_DIR, `*${TMP_EXT}`, ...patterns].map(p => p.replace(/\/+$/, ''));
   return rel => all.some(p => minimatch(rel, p, { dot: true, matchBase: !p.includes('/') }));
 }
 
