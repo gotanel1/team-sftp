@@ -7,7 +7,7 @@ exports.run = async () => {
   // ssh2-sftp-client เป็น ESM: import() ใช้ได้ทุกเวอร์ชันของ Node ใน extension host
   const { default: SftpClient } = await import('ssh2-sftp-client');
   // รอ activate เสร็จก่อน ไม่งั้น save อาจเกิดก่อน extension ลงทะเบียน onDidSave
-  await vscode.extensions.getExtension('local.team-sftp').activate();
+  await vscode.extensions.getExtension('gotanel1.team-sftp').activate();
   const folder = vscode.workspace.workspaceFolders[0].uri.fsPath;
   const name = `smoke-${Date.now()}.txt`;
   const file = path.join(folder, name);
