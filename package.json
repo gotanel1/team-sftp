@@ -1,0 +1,92 @@
+{
+  "name": "team-sftp",
+  "displayName": "Team SFTP",
+  "description": "SFTP upload/download ที่ตรวจ conflict ก่อนอัปโหลด",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:.vscode/sftp.json"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "teamSftp.config",
+        "title": "Team SFTP: Config"
+      },
+      {
+        "command": "teamSftp.upload",
+        "title": "Team SFTP: Upload File"
+      },
+      {
+        "command": "teamSftp.download",
+        "title": "Team SFTP: Download File"
+      },
+      {
+        "command": "teamSftp.syncFolder",
+        "title": "Team SFTP: Sync Folder"
+      },
+      {
+        "command": "teamSftp.downloadFolder",
+        "title": "Team SFTP: Download Folder"
+      },
+      {
+        "command": "teamSftp.resolve",
+        "title": "Team SFTP: Resolve Conflicts"
+      },
+      {
+        "command": "teamSftp.forgetHostKey",
+        "title": "Team SFTP: Forget Host Key"
+      },
+      {
+        "command": "teamSftp.refresh",
+        "title": "Refresh",
+        "icon": "$(refresh)"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "teamSftp.remote",
+          "name": "Remote (SFTP)"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "teamSftp.refresh",
+          "when": "view == teamSftp.remote",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node18 --external:vscode --external:cpu-features --external:*.node --outfile=dist/extension.js --sourcemap",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:smoke": "npm run build && node test/smoke/run.js",
+    "package": "npm run build && vsce package --no-dependencies --skip-license --allow-missing-repository"
+  },
+  "dependencies": {
+    "minimatch": "^11.0.12",
+    "node-diff3": "^4.0.0",
+    "ssh2-sftp-client": "^13.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/ssh2-sftp-client": "^9.0.6",
+    "@types/vscode": "1.90",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
+  }
+}
