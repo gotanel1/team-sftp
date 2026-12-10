@@ -7,7 +7,8 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": { "node-diff3": ["./node_modules/node-diff3/dist/ts/diff3.d.ts"] }
   },
   "include": ["src", "test/unit", "test/integration"]
 }
