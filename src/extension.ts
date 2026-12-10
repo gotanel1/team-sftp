@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -10,9 +10,9 @@ import { sha1 } from './conflict';
 import { hasMarkers, isBinary } from './merge';
 import { ConnectOptions, Remote } from './remote';
 import { BaseStore } from './baseStore';
-import { download, tryUpload } from './transfer';
+import { fetchRemote, tryUpload } from './transfer';
 import { buildPlan, makeIgnore, pool, walkRemote } from './sync';
-import { App, downloadFlow, serial, uploadFlow } from './ui';
+import { App, downloadFlow, isDirty, readLocal, serial, uploadFlow, writeLocal } from './ui';
 import { Watcher } from './watcher';
 import { RemoteTree } from './remoteExplorer';
 
@@ -27,6 +27,8 @@ const TEMPLATE = `{
 }
 `;
 
+type UriOf = (rel: string) => vscode.Uri;
+
 export function activate(context: vscode.ExtensionContext) {
   const folder = vscode.workspace.workspaceFolders?.[0]; // shortcut: รองรับ workspace folder แรกเท่านั้น
   if (!folder) return;
@@ -37,24 +39,34 @@ export function activate(context: vscode.ExtensionContext) {
 
   let app: App | undefined;
   let loading: Promise<App> | undefined;
-  const getApp = (): Promise<App> =>
-    app ? Promise.resolve(app) : (loading ??= createApp(context, root, cfgUri, status).then(
-      a => (app = a),
-      e => { loading = undefined; throw e; },
-    ));
-  const reset = () => { void app?.ctx.remote.end(); app = undefined; loading = undefined; };
+  let gen = 0; // เพิ่มทุกครั้งที่ reset: app ที่สร้างเสร็จหลัง reset ใช้ config เก่า ต้องทิ้ง
+  const getApp = (): Promise<App> => {
+    if (app) return Promise.resolve(app);
+    if (!loading) {
+      const g = gen;
+      loading = createApp(context, root, cfgUri, status).then(
+        a => {
+          if (g !== gen) { void a.ctx.remote.end(); return getApp(); }
+          return (app = a);
+        },
+        e => { if (g === gen) loading = undefined; throw e; },
+      );
+    }
+    return loading;
+  };
+  const reset = () => { gen++; void app?.ctx.remote.end(); app = undefined; loading = undefined; };
 
   const relOf = (uri: vscode.Uri): string | undefined => {
     if (uri.scheme !== 'file') return;
     const rel = path.relative(root, uri.fsPath).split(path.sep).join('/');
     return !rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? undefined : rel;
   };
-  const uriOf = (rel: string) => vscode.Uri.joinPath(folder.uri, rel);
+  const uriOf: UriOf = rel => vscode.Uri.joinPath(folder.uri, rel);
 
   const run = (fn: (a: App) => Promise<unknown>) =>
     getApp().then(fn).catch(async (e: any) => {
       const msg = String(e?.message ?? e);
-      if (/authentication/i.test(msg) && app) { await context.secrets.delete(app.secretKey); reset(); }
+      if (/All configured authentication methods failed/i.test(msg) && app) { await context.secrets.delete(app.secretKey); reset(); }
       if (/verification failed|Host denied/i.test(msg)) {
         vscode.window.showErrorMessage('Team SFTP: host key ของเซิร์ฟเวอร์เปลี่ยน อาจมีคนดักข้อมูลอยู่ ถ้าตั้งใจเปลี่ยนเซิร์ฟเวอร์ ให้รัน "Team SFTP: Forget Host Key"');
         return;
@@ -75,6 +87,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     status,
     watcher,
+    tree,
     vscode.window.registerTreeDataProvider('teamSftp.remote', tree),
 
     vscode.workspace.onDidSaveTextDocument(doc => {
@@ -93,8 +106,12 @@ export function activate(context: vscode.ExtensionContext) {
       const cur = activeRel();
       if (!cur) return;
       const [rel, doc] = cur;
-      if (doc.isDirty) await doc.save();
-      await run(a => serial(rel, () => uploadFlow(a, rel, doc.uri, true)));
+      await run(async a => {
+        // upload on save จะอัปโหลดให้เอง ถ้าเรียกซ้ำตรงนี้จะได้ conflict prompt สองรอบ
+        const hookUploads = a.cfg.uploadOnSave && !a.ignored(rel) && !a.pending.has(rel);
+        if (doc.isDirty && (await doc.save()) && hookUploads) return;
+        await serial(rel, () => uploadFlow(a, rel, doc.uri, true));
+      });
     }),
 
     vscode.commands.registerCommand('teamSftp.download', async () => {
@@ -110,15 +127,19 @@ export function activate(context: vscode.ExtensionContext) {
     ),
 
     vscode.commands.registerCommand('teamSftp.syncFolder', () => run(a => syncFolder(a, uriOf))),
-    vscode.commands.registerCommand('teamSftp.downloadFolder', () => run(downloadFolder)),
+    vscode.commands.registerCommand('teamSftp.downloadFolder', () => run(a => downloadFolder(a, uriOf))),
     vscode.commands.registerCommand('teamSftp.refresh', () => tree.refresh()),
 
     vscode.commands.registerCommand('teamSftp.openRemote', (rel: string) =>
       run(async a => {
         const uri = uriOf(rel);
-        try { await vscode.workspace.fs.stat(uri); } catch {
-          const data = await download(a.ctx, rel);
-          await vscode.workspace.fs.writeFile(uri, data);
+        // rel มาจาก tree แต่คำสั่งนี้เรียกจากที่อื่นได้ ต้องอยู่ในโปรเจกต์และไม่ถูก ignore
+        if (relOf(uri) !== rel || a.ignored(rel)) throw new Error(`เปิด ${rel} ไม่ได้`);
+        if (!(await readLocal(uri))) {
+          await serial(rel, async () => {
+            const remote = await fetchRemote(a.ctx, rel);
+            await writeLocal(a, rel, uri, remote.data, remote);
+          });
         }
         await vscode.window.showTextDocument(uri);
       }),
@@ -174,12 +195,18 @@ async function createApp(context: vscode.ExtensionContext, root: string, cfgUri:
     storageDir,
     secretKey,
     pending: new Set(),
+    changed: new Set(),
     ignored: makeIgnore(cfg.ignore),
     ctx: { remote, bases: new BaseStore(path.join(storageDir, 'bases', sha1(Buffer.from(`${cfg.host}:${cfg.port}:${cfg.remotePath}`)))), user },
     refreshStatus() {
       const n = a.pending.size;
-      status.text = offline ? '$(debug-disconnect) SFTP ออฟไลน์' : n ? `$(warning) SFTP conflict ${n}` : '$(cloud) SFTP';
-      status.tooltip = n ? `กดเพื่อจัดการ:\n${[...a.pending].join('\n')}` : `${cfg.username}@${cfg.host} (${user})`;
+      const c = a.changed.size;
+      status.text = offline ? '$(debug-disconnect) SFTP ออฟไลน์' : n ? `$(warning) SFTP conflict ${n}` : c ? `$(warning) SFTP ${c}` : '$(cloud) SFTP';
+      const lines = [
+        ...(n ? ['ค้าง conflict (กดเพื่อจัดการ):', ...a.pending] : []),
+        ...(c ? ['ถูกแก้บนเซิร์ฟเวอร์:', ...a.changed] : []),
+      ];
+      status.tooltip = lines.length ? lines.join('\n') : `${cfg.username}@${cfg.host} (${user})`;
       status.show();
     },
   };
@@ -197,7 +224,26 @@ async function gitUser(cwd: string): Promise<string | undefined> {
   }
 }
 
-async function syncFolder(a: App, uriOf: (rel: string) => vscode.Uri) {
+/** รันทีละไฟล์ใน pool โดยไม่ให้ไฟล์เดียวที่พังหยุดไฟล์อื่น คืนรายการที่พังไว้สรุปตอนท้าย */
+async function poolEach(items: string[], tick: () => void, fn: (rel: string) => Promise<void>): Promise<string[]> {
+  const failed: string[] = [];
+  await pool(items, 4, async rel => {
+    try {
+      await fn(rel);
+    } catch (e: any) {
+      failed.push(`${rel}: ${e?.message ?? e}`);
+    }
+    tick();
+  });
+  return failed;
+}
+
+function reportFailed(failed: string[]) {
+  if (!failed.length) return;
+  vscode.window.showWarningMessage(`Team SFTP: ข้าม/ไม่สำเร็จ ${failed.length} ไฟล์`, { modal: true, detail: failed.slice(0, 20).join('\n') });
+}
+
+async function syncFolder(a: App, uriOf: UriOf) {
   const progress = { location: vscode.ProgressLocation.Notification };
   const plan = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังเทียบไฟล์…' }, () => buildPlan(a.ctx, a.root, a.ignored));
   const work = plan.upload.length + plan.download.length + plan.conflict.length;
@@ -207,45 +253,59 @@ async function syncFolder(a: App, uriOf: (rel: string) => vscode.Uri) {
   if ((await vscode.window.showInformationMessage(summary, { modal: true, detail }, 'เริ่ม sync')) !== 'เริ่ม sync') return;
 
   const conflicts: string[] = [];
-  await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลัง sync' }, async p => {
+  const conflict = (rel: string) => {
+    conflicts.push(rel);
+    a.pending.add(rel); // ถ้าปิด VS Code หรือเลิกกลางทาง ยังเห็นใน status bar
+    a.refreshStatus();
+  };
+  const failed = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลัง sync' }, async p => {
     let done = 0;
     const tick = () => p.report({ message: `${++done}/${work}` });
-    await pool([...plan.upload, ...plan.conflict], 4, async rel => {
+    const up = await poolEach([...plan.upload, ...plan.conflict], tick, async rel => {
       const local = await readFile(path.join(a.root, rel));
       const r = !isBinary(local) && hasMarkers(local.toString('utf8')) ? undefined : await serial(rel, () => tryUpload(a.ctx, rel, local));
-      if (r?.kind !== 'uploaded') conflicts.push(rel);
-      tick();
+      if (r?.kind !== 'uploaded') return conflict(rel);
+      a.pending.delete(rel);
+      a.changed.delete(rel);
     });
-    await pool(plan.download, 4, async rel => {
-      const data = await serial(rel, () => download(a.ctx, rel));
-      const abs = path.join(a.root, rel);
-      await mkdir(path.dirname(abs), { recursive: true });
-      await writeFile(abs, data);
-      tick();
-    });
+    const down = await poolEach(plan.download, tick, rel =>
+      serial(rel, async () => {
+        const uri = uriOf(rel);
+        const remote = await fetchRemote(a.ctx, rel);
+        // ตรวจใหม่ตอนจะเขียน: ไฟล์ในเครื่องอาจถูกแก้หลังเทียบไฟล์
+        const local = await readLocal(uri);
+        if (local && sha1(local) !== (await a.ctx.bases.get(rel))?.hash) return conflict(rel);
+        await writeLocal(a, rel, uri, remote.data, remote); // editor ที่ยังไม่ save → DirtyError → เข้ารายการข้าม
+      }),
+    );
+    return [...up, ...down];
   });
-  for (const rel of conflicts) await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true));
+  a.refreshStatus();
+  reportFailed(failed);
+  for (const rel of conflicts) await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true)); // ที่ไม่ได้จัดการยังค้างใน pending
 }
 
-async function downloadFolder(a: App) {
+async function downloadFolder(a: App, uriOf: UriOf) {
   const progress = { location: vscode.ProgressLocation.Notification };
-  const files = [...(await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังอ่านรายการไฟล์…' }, () => walkRemote(a.ctx.remote, a.ignored))).keys()];
+  const all = [...(await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังอ่านรายการไฟล์…' }, () => walkRemote(a.ctx.remote, a.ignored))).keys()];
+  const skipped = new Set(all.filter(rel => a.pending.has(rel) || isDirty(uriOf(rel))));
+  const files = all.filter(rel => !skipped.has(rel));
+  const skipNote = skipped.size ? `\n\nข้าม ${skipped.size} ไฟล์ที่ยังไม่ได้ save หรือค้าง conflict:\n${[...skipped].slice(0, 20).join('\n')}` : '';
   const ok = await vscode.window.showWarningMessage(
     `ดาวน์โหลด ${files.length} ไฟล์จากเซิร์ฟเวอร์?`,
-    { modal: true, detail: 'ไฟล์ในเครื่องที่ชื่อซ้ำจะถูกเขียนทับด้วยของบนเซิร์ฟเวอร์ ใช้ตอนเริ่มใช้งานครั้งแรกเพื่อสร้าง base' },
+    { modal: true, detail: `ไฟล์ในเครื่องที่ชื่อซ้ำจะถูกเขียนทับด้วยของบนเซิร์ฟเวอร์ ใช้ตอนเริ่มใช้งานครั้งแรกเพื่อสร้าง base${skipNote}` },
     'ดาวน์โหลด',
   );
   if (ok !== 'ดาวน์โหลด') return;
-  await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังดาวน์โหลด' }, async p => {
+  const failed = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังดาวน์โหลด' }, async p => {
     let done = 0;
-    await pool(files, 4, async rel => {
-      const data = await serial(rel, () => download(a.ctx, rel));
-      const abs = path.join(a.root, rel);
-      await mkdir(path.dirname(abs), { recursive: true });
-      await writeFile(abs, data);
-      a.pending.delete(rel);
-      p.report({ message: `${++done}/${files.length}` });
-    });
+    return poolEach(files, () => p.report({ message: `${++done}/${files.length}` }), rel =>
+      serial(rel, async () => {
+        const remote = await fetchRemote(a.ctx, rel);
+        await writeLocal(a, rel, uriOf(rel), remote.data, remote);
+      }),
+    );
   });
   a.refreshStatus();
+  reportFailed(failed);
 }

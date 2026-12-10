@@ -3,7 +3,7 @@ import { posix } from 'node:path';
 import type { RemoteEntry } from './remote';
 import type { App } from './ui';
 
-export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry> {
+export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry>, vscode.Disposable {
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
 
@@ -11,6 +11,10 @@ export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry> {
 
   refresh() {
     this.changed.fire();
+  }
+
+  dispose() {
+    this.changed.dispose();
   }
 
   getTreeItem(e: RemoteEntry): vscode.TreeItem {
