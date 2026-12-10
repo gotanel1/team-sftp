@@ -9,7 +9,7 @@ export interface Config {
   user?: string;
 }
 
-const ALWAYS_IGNORE = ['.vscode', '.git', '.sftp-meta'];
+const ALWAYS_IGNORE = ['.vscode', '.git']; // .sftp-meta กับ *.sftp-tmp makeIgnore ใส่ให้เสมอ
 
 // shortcut: ใช้ JSON.parse ไม่รองรับ comment ใน sftp.json ถ้าทีมต้องการค่อยเปลี่ยนเป็น jsonc-parser
 export function parseConfig(text: string): Config {

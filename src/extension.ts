@@ -28,6 +28,7 @@ const TEMPLATE = `{
 `;
 
 type UriOf = (rel: string) => vscode.Uri;
+const ignoredMessage = (rel: string) => `${rel} อยู่ใน ignore ของ sftp.json (หรือเป็นไฟล์ของระบบ) อัปโหลด/ดาวน์โหลดไม่ได้`;
 
 export function activate(context: vscode.ExtensionContext) {
   const folder = vscode.workspace.workspaceFolders?.[0]; // shortcut: รองรับ workspace folder แรกเท่านั้น
@@ -107,8 +108,9 @@ export function activate(context: vscode.ExtensionContext) {
       if (!cur) return;
       const [rel, doc] = cur;
       await run(async a => {
+        if (a.ignored(rel)) throw new Error(ignoredMessage(rel));
         // upload on save จะอัปโหลดให้เอง ถ้าเรียกซ้ำตรงนี้จะได้ conflict prompt สองรอบ
-        const hookUploads = a.cfg.uploadOnSave && !a.ignored(rel) && !a.pending.has(rel);
+        const hookUploads = a.cfg.uploadOnSave && !a.pending.has(rel);
         if (doc.isDirty && (await doc.save()) && hookUploads) return;
         await serial(rel, () => uploadFlow(a, rel, doc.uri, true));
       });
@@ -116,7 +118,10 @@ export function activate(context: vscode.ExtensionContext) {
 
     vscode.commands.registerCommand('teamSftp.download', async () => {
       const cur = activeRel();
-      if (cur) await run(a => serial(cur[0], () => downloadFlow(a, cur[0], cur[1].uri)));
+      if (cur) await run(async a => {
+        if (a.ignored(cur[0])) throw new Error(ignoredMessage(cur[0]));
+        await serial(cur[0], () => downloadFlow(a, cur[0], cur[1].uri));
+      });
     }),
 
     vscode.commands.registerCommand('teamSftp.resolve', () =>

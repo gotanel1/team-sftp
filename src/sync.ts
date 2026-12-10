@@ -24,7 +24,9 @@ export function classify({ local, remote, base, meta }: Entry): Action {
 
 export function makeIgnore(patterns: string[]): (rel: string) => boolean {
   const all = [META_DIR, `*${TMP_EXT}`, ...patterns].map(p => p.replace(/\/+$/, ''));
-  return rel => all.some(p => minimatch(rel, p, { dot: true, matchBase: !p.includes('/') }));
+  const match = (path: string) => all.some(p => minimatch(path, p, { dot: true, matchBase: !p.includes('/') }));
+  // ignore โฟลเดอร์ = ignore ทุกอย่างข้างใน: เช็กทุก prefix ของ path ไม่ใช่แค่ตัวไฟล์
+  return rel => rel.split('/').some((_, i, s) => match(s.slice(0, i + 1).join('/')));
 }
 
 export async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {

@@ -32,6 +32,13 @@ describe('makeIgnore', () => {
   it('ไฟล์ปกติ', () => expect(ig('src/a.ts')).toBe(false));
   it('.sftp-meta ถูกข้ามเสมอ', () => expect(makeIgnore([])('.sftp-meta')).toBe(true));
   it('ไฟล์ .sftp-tmp ที่ค้างจากการอัปโหลดถูกข้ามเสมอ', () => expect(makeIgnore([])('src/a.ts.1a2b3c4d.sftp-tmp')).toBe(true));
+  it('ไฟล์ข้างในโฟลเดอร์ที่ ignore ถูกข้ามด้วย', () => {
+    const cfg = makeIgnore(['.vscode', '.git', 'node_modules', 'dist/']);
+    for (const rel of ['.vscode/settings.json', '.vscode/sftp.json', '.git/COMMIT_EDITMSG', 'node_modules/x/index.js', 'dist/a.js', '.sftp-meta/a.php.json', 'src/node_modules/y.js'])
+      expect(cfg(rel), rel).toBe(true);
+    expect(cfg('src/dist.ts')).toBe(false);
+    expect(cfg('src/a.php')).toBe(false);
+  });
 });
 
 describe('pool / walkLocal', () => {
