@@ -52,11 +52,17 @@ describe.skipIf(!enabled)('transfer', () => {
     expect(await tryUpload(B, 'x.txt', buf('mine'))).toMatchObject({ kind: 'conflict', decision: { reason: 'noBase' } });
   });
 
-  it('ไม่มี base แต่เนื้อหาเท่ากัน → อัปโหลดได้', async () => {
+  it('ไม่มี base แต่เนื้อหาเท่ากัน → ใช้ของบนเซิร์ฟเวอร์เป็น base ไม่อัปโหลดซ้ำและไม่แก้ meta', async () => {
     const root = newRoot();
     const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
     await tryUpload(A, 'x.txt', buf('same'));
-    expect((await tryUpload(B, 'x.txt', buf('same'))).kind).toBe('uploaded');
+    const old = 1_600_000_000_000; // ย้อน mtime ไปไกลๆ: ถ้ามีการอัปโหลดซ้ำ mtime จะเปลี่ยนแน่นอน
+    await setMtime(A.remote.abs('x.txt'), old);
+    const before = (await A.remote.stat('x.txt'))!;
+    expect(await tryUpload(B, 'x.txt', buf('same'))).toEqual({ kind: 'uploaded' });
+    expect(await B.remote.stat('x.txt')).toEqual(before);
+    expect((await readMeta(B.remote, 'x.txt'))?.user).toBe('A');
+    expect(await B.bases.get('x.txt')).toEqual({ ...before, hash: sha1(buf('same')) });
   });
 
   it('ไฟล์ถูกลบบนเซิร์ฟเวอร์ → conflict deleted', async () => {

@@ -27,6 +27,11 @@ export async function tryUpload(ctx: Ctx, rel: string, local: Buffer): Promise<U
     }
     if (d.kind === 'conflict') return { kind: 'conflict', decision: d, remoteStat, remoteContent };
     if (d.kind === 'needHash') throw new Error('unreachable: needHash after hashing');
+    // ไม่มี base แต่ของบนเซิร์ฟเวอร์เหมือนของเราทุก byte: รับเป็น base เลย ไม่อัปโหลดซ้ำและไม่เขียนชื่อเราทับคนอัปโหลดจริงใน meta
+    if (!base && remoteStat && remoteContent && sha1(remoteContent) === localHash) {
+      await ctx.bases.set(rel, remoteStat, remoteContent);
+      return { kind: 'uploaded' };
+    }
     try {
       return await commit(ctx, rel, local, remoteStat);
     } catch (e) {

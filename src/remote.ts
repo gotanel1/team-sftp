@@ -16,7 +16,8 @@ export interface RemoteEntry { rel: string; isDir: boolean; stat: FileStat }
 
 export const TMP_EXT = '.sftp-tmp';
 
-const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCONN', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ERR_NOT_CONNECTED']);
+const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCONN', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ERR_NOT_CONNECTED',
+  'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'ENETDOWN']); // เน็ตหลุด/DNS ล้ม: ต่อใหม่ได้เมื่อเน็ตกลับมา
 // ข้อความ connection หลุดของ ssh2-sftp-client/ssh2 ซึ่งขึ้นต้นหลัง "name: " เสมอ จึงไม่ไปตรงกับชื่อไฟล์ใน path
 const RETRY_TEXT = /(^|: )(No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b/i;
 const isRetryable = (e: any) => RETRY_CODES.has(e?.code) || RETRY_TEXT.test(String(e?.message ?? e));

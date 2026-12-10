@@ -60,6 +60,15 @@ describe('Remote.run', () => {
     expect(offline).toHaveBeenCalledWith(true);
   });
 
+  it.each(['ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'ENETDOWN'])('เน็ตหลุด/DNS ล้มตอน connect (%s) → retry', async code => {
+    const { r, clients, sleep } = setup({ stat: async () => ({ isFile: true, modifyTime: 0, size: 0 }) }, (c, i) => {
+      if (i === 0) c.connect = vi.fn(async () => { throw err(`getaddrinfo ${code} h`, code); });
+    });
+    expect(await r.stat('a')).toEqual({ mtime: 0, size: 0 });
+    expect(clients).toHaveLength(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
   it('เรียกพร้อมกันหลายครั้ง → ต่อ connection เดียว', async () => {
     const { r, clients } = setup({ stat: async () => ({ isFile: true, modifyTime: 0, size: 0 }) });
     await Promise.all([r.stat('a'), r.stat('b'), r.stat('c'), r.stat('d')]);
