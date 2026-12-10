@@ -17,7 +17,7 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 - **Download Folder.** Use it once when you start, so every file has a sync base.
 - **Watcher.** While a file is open, you get a notification if it changes on the server.
 - **Remote Explorer.** Browse the server from the **Team SFTP** icon in the Activity Bar, like the old SFTP extension. Click a file to open it.
-- **Search.** The 🔍 button in the Remote Explorer searches file names across the whole server (ignored folders are skipped) and opens the file you pick.
+- **Search.** The 🔍 button in the Remote Explorer searches file names across the whole server (ignored folders are skipped) and opens the file you pick. The file list is cached; use **Refresh** (⟳) or the reload item at the top of the search box to read it again.
 - **Right-click Upload / Download.** Right-click files or folders in the Explorer or the Remote Explorer (multi-select works). Uploads go through the conflict check; a folder download asks first and skips files you haven't saved.
 - **Status bar.** Shows when you're offline, have conflicts, files changed on the server, or saves that didn't upload. Click it to resolve.
 
