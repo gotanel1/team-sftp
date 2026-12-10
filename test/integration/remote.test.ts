@@ -34,6 +34,43 @@ describe.skipIf(!enabled).each(protocols)('Remote (%s)', p => {
     await r.writeFile(metaRel('c.txt'), Buffer.from('{"hash":"h","user":{},"time":"x"}'));
     expect(await readMeta(r, 'c.txt')).toBeUndefined();
   });
+  it('remotePath แบบ relative (ต่อจากโฟลเดอร์ตอน login) ไม่ลึกลงไปเรื่อยๆ หลังสร้างโฟลเดอร์', async () => {
+    const root = newRoot();
+    const relRoot = newRemote(p, root.slice(1)); // "upload/t-…": home ของ tester ทั้งสองเซิร์ฟเวอร์คือ "/"
+    try {
+      await relRoot.putAtomic('d/one.txt', Buffer.from('1'), async () => {});
+      await relRoot.putAtomic('d/two.txt', Buffer.from('2'), async () => {});
+      expect((await relRoot.list('d')).map(e => e.rel).sort()).toEqual(['d/one.txt', 'd/two.txt']);
+    } finally {
+      await relRoot.end();
+    }
+    const absRoot = newRemote(p, root);
+    try {
+      expect((await absRoot.get('d/two.txt')).toString()).toBe('2');
+    } finally {
+      await absRoot.end();
+    }
+  });
+  it.runIf(p === 'ftp')('FTPS: data connection resume session ของ control ที่ตรวจใบรับรองแล้ว (สิ่งที่การตรวจ data connection อาศัย)', async () => {
+    const f = newRemote(p, newRoot());
+    try {
+      await f.writeFile('x.txt', Buffer.from('x'));
+      const c = (f as any).client;
+      const pinned = c.prepareTransfer; // ตัวที่ FtpRemote ห่อไว้ตรวจใบรับรอง
+      const resumed: boolean[] = [];
+      Object.defineProperty(c, 'prepareTransfer', { configurable: true, value: async (ftp: any) => {
+        const res = await pinned(ftp);
+        const s = ftp.dataSocket;
+        s.once('secureConnect', () => resumed.push(s.isSessionReused()));
+        return res;
+      } });
+      expect((await f.get('x.txt')).toString()).toBe('x');
+      await f.list('');
+      expect(resumed).toEqual([true, true]);
+    } finally {
+      await f.end();
+    }
+  });
   it('รหัสผ่านผิด → error ทันที ไม่ retry', async () => {
     const bad = newRemote(p, '/upload', 'wrong');
     await expect(bad.stat('x')).rejects.toThrow(authError[p]);

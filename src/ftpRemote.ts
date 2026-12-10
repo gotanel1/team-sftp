@@ -1,4 +1,4 @@
-import { Client } from 'basic-ftp';
+import { Client, FTPContext } from 'basic-ftp';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
@@ -19,9 +19,16 @@ export interface FtpOptions {
 
 // reply ถาวรของเซิร์ฟเวอร์ที่ไม่ยอม rename ทับไฟล์ที่มีอยู่ (เช่น IIS) ไม่ใช่ error ของ connection
 const isOverwriteRefused = (e: any) => typeof e?.code === 'number' && e.code >= 500 && /already exists\.?$/i.test(String(e.message));
+const hostDenied = (host: string, fp: string | undefined) => new Error(`Host denied: ใบรับรอง FTPS ของ ${host} ไม่ตรงกับที่จำไว้ (${fp})`);
+const hex = () => randomBytes(4).toString('hex');
+// stat กับ list ต้องได้ mtime เท่ากันเป๊ะ (fast path เอาไปเทียบกัน) เซิร์ฟเวอร์บางตัวให้เศษวินาทีไม่เท่ากัน: ใช้แค่วินาที
+const toSeconds = (ms: number) => Math.floor(ms / 1000) * 1000;
+const mlsxDate = (v: string) => Date.UTC(+v.slice(0, 4), +v.slice(4, 6) - 1, +v.slice(6, 8), +v.slice(8, 10), +v.slice(10, 12), +v.slice(12, 14));
 
 export class FtpRemote implements RemoteFs {
   private client?: Client;
+  private pinned?: string; // fingerprint ใบรับรองของ control connection ที่ผ่าน TOFU แล้ว data connection ต้องตรงกัน
+  private mlst = false;
   private tail: Promise<unknown> = Promise.resolve();
   // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) รันเลย ไม่งั้นรอคิวตัวเองจน deadlock
   private current = new AsyncLocalStorage<Client>();
@@ -45,17 +52,46 @@ export class FtpRemote implements RemoteFs {
     await c.connect(host, port);
     if (secure) {
       // ใบรับรองของเซิร์ฟเวอร์ทั่วไปมัก self-signed หรือออกให้ชื่ออื่น จึงไม่ตรวจแบบ CA แต่จำ fingerprint แบบ host key ของ SSH แทน
-      await c.useTLS({ host, rejectUnauthorized: false, checkServerIdentity: () => undefined }).catch(e => { throw Object.assign(e, { tlsFailed: true }); });
+      await c.useTLS({ host, rejectUnauthorized: false, checkServerIdentity: () => undefined })
+        .catch(e => { throw isRetryable(e) ? e : Object.assign(e, { tlsFailed: true }); });
       // ตรวจก่อน login: ถ้าเป็นเครื่องปลอม รหัสผ่านต้องไม่ถูกส่งไป
       const fp = (c.ftp.socket as TLSSocket).getPeerCertificate().fingerprint256;
       if (certVerifier && !certVerifier(fp)) {
         c.close();
-        throw new Error(`Host denied: ใบรับรอง FTPS ของ ${host} ไม่ตรงกับที่จำไว้ (${fp})`);
+        throw hostDenied(host, fp);
       }
+      this.pinned = fp;
+      this.pinDataConnections(c);
     }
     await c.login(username, password);
     await c.useDefaultSettings();
+    this.mlst = c.availableListCommands[0] === 'MLSD'; // useDefaultSettings เลือก MLSD เมื่อ FEAT มี MLST
+    // ensureDir/cd เปลี่ยน cwd: root แบบ relative ต้องแปลงเป็น path เต็มครั้งเดียว ไม่งั้นจะลึกลงไปเรื่อยๆ
+    if (!this.root.startsWith('/')) this.root = posix.join(await c.pwd(), this.root);
     return c;
+  }
+
+  /**
+   * basic-ftp เปิด data connection ด้วย tlsOptions ของ control (ไม่ตรวจใบรับรอง) จึงตรวจซ้ำทุก data connection
+   * ตอน handshake เสร็จ ก่อนมีข้อมูลรับหรือส่ง ไม่ตรง → destroy ซึ่ง basic-ftp ยกเลิกงานด้วย error นั้น
+   */
+  private pinDataConnections(c: Client) {
+    let strategy = c.prepareTransfer;
+    Object.defineProperty(c, 'prepareTransfer', {
+      configurable: true,
+      get: () => async (ftp: FTPContext) => {
+        const res = await strategy(ftp);
+        const s = ftp.dataSocket as TLSSocket | undefined;
+        s?.once('secureConnect', () => {
+          // session ที่ resume ได้มาจาก handshake ที่ตรวจแล้วเท่านั้น (เครื่องปลอมไม่มี secret ของ session) และไม่มีใบรับรองให้ดู
+          if (s.isSessionReused()) return;
+          const fp = s.getPeerCertificate().fingerprint256;
+          if (fp !== this.pinned) s.destroy(hostDenied(this.opts.host, fp));
+        });
+        return res;
+      },
+      set: v => { strategy = v; }, // basic-ftp เปลี่ยนเป็น strategy (EPSV/PASV) ที่ใช้ได้หลังลองครั้งแรก
+    });
   }
 
   private drop() {
@@ -66,6 +102,7 @@ export class FtpRemote implements RemoteFs {
   /** basic-ftp รันได้ทีละงาน: ทุกงานต่อคิวเดียวกัน retry เฉพาะ error ของ connection แบบเดียวกับ Remote */
   private run<T>(fn: (c: Client) => Promise<T>): Promise<T> {
     const inside = this.current.getStore();
+    // คำสั่งซ้อนในงานที่กำลังรันใช้ client เดียวกัน ต้องเรียกทีละคำสั่ง (await) ห้าม Promise.all
     if (inside) return fn(inside); // error ขึ้นไปให้งานข้างนอก retry ทั้งงาน
     const task = this.tail.then(() => this.attempt(fn));
     this.tail = task.catch(() => {});
@@ -90,10 +127,19 @@ export class FtpRemote implements RemoteFs {
     }
   }
 
+  /** MLST ใช้ fact ชุดเดียวกับ MLSD ของ list (MDTM บางเซิร์ฟเวอร์เป็นเวลาท้องถิ่น) ไม่มี MLST → SIZE + MDTM ซึ่ง list ก็ใช้ตอนไม่มีเวลา */
   private async statOf(c: Client, path: string): Promise<FileStat | undefined> {
     try {
+      if (this.mlst) {
+        const line = (await c.send(`MLST ${path}`)).message.split(/\r?\n/).find(l => l.startsWith(' ')) ?? '';
+        const facts = new Map(line.trim().split(' ')[0].split(';').map(f => [f.slice(0, f.indexOf('=')).toLowerCase(), f.slice(f.indexOf('=') + 1)]));
+        const type = facts.get('type')?.toLowerCase();
+        if (type === 'dir' || type === 'cdir' || type === 'pdir') return undefined;
+        // type อื่น (เช่น symlink): SIZE/MDTM ตาม link ไปหาไฟล์ เหมือน stat ของ SFTP
+        if (type === 'file') return { mtime: toSeconds(mlsxDate(facts.get('modify') ?? '')), size: Number(facts.get('size')) };
+      }
       const size = await c.size(path);
-      return { mtime: (await c.lastMod(path)).getTime(), size }; // MDTM ละเอียดระดับวินาที เท่ากับ modify ของ MLSD ใน list
+      return { mtime: toSeconds((await c.lastMod(path)).getTime()), size };
     } catch (e: any) {
       if (e?.code === 550) return undefined; // ไม่มีไฟล์ หรือเป็นโฟลเดอร์
       throw e;
@@ -116,9 +162,9 @@ export class FtpRemote implements RemoteFs {
   }
 
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat> {
-    const dst = this.abs(rel);
-    const tmp = `${dst}.${randomBytes(4).toString('hex')}${TMP_EXT}`;
     return this.run(async c => {
+      const dst = this.abs(rel); // หลัง connect: root แบบ relative แปลงเป็น path เต็มแล้ว
+      const tmp = `${dst}.${hex()}${TMP_EXT}`;
       await c.ensureDir(posix.dirname(dst)); // เปลี่ยน cwd: ทุกคำสั่งในไฟล์นี้จึงใช้ path เต็ม
       try {
         await c.uploadFrom(Readable.from(data), tmp);
@@ -126,10 +172,9 @@ export class FtpRemote implements RemoteFs {
         try {
           await c.rename(tmp, dst);
         } catch (e) {
-          // เฉพาะเซิร์ฟเวอร์ที่ไม่ยอม rename ทับ: ลบของเดิมก่อนแล้ว rename error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามลบไฟล์จริง
+          // เฉพาะเซิร์ฟเวอร์ที่ไม่ยอม rename ทับ error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามแตะไฟล์จริง
           if (!isOverwriteRefused(e)) throw e;
-          await c.remove(dst);
-          await c.rename(tmp, dst);
+          await this.replace(c, rel, tmp, dst);
         }
       } catch (e) {
         await c.remove(tmp).catch(() => {});
@@ -139,6 +184,22 @@ export class FtpRemote implements RemoteFs {
       if (!s) throw new Error(`${rel} หายไปหลังอัปโหลด`);
       return s;
     });
+  }
+
+  /** rename ทับไม่ได้: ย้ายของเดิมออกก่อน ลบได้เมื่อของใหม่เข้าที่แล้วเท่านั้น ถ้าไม่สำเร็จย้ายของเดิมกลับ */
+  private async replace(c: Client, rel: string, tmp: string, dst: string) {
+    const bak = `${dst}.${hex()}.bak${TMP_EXT}`;
+    await c.rename(dst, bak);
+    try {
+      await c.rename(tmp, dst);
+    } catch (e: any) {
+      await c.rename(bak, dst).catch(() => {
+        // ไม่ใช้ข้อความที่ retry ได้: retry จะเห็นไฟล์หายแล้วตัดสินผิด ของเดิมยังอยู่ที่ bak
+        throw new Error(`${rel}: ย้ายไฟล์เข้าที่ไม่สำเร็จ ไฟล์เดิมบนเซิร์ฟเวอร์อยู่ที่ ${bak} (${e?.message ?? e})`);
+      });
+      throw e;
+    }
+    await c.remove(bak).catch(() => {}); // ของใหม่เข้าที่แล้ว ลบของเดิมไม่ได้ก็แค่เหลือไฟล์ขยะ (ถูก ignore)
   }
 
   writeFile(rel: string, data: Buffer): Promise<void> {
@@ -155,10 +216,15 @@ export class FtpRemote implements RemoteFs {
   list(relDir: string): Promise<RemoteEntry[]> {
     return this.run(async c => {
       await c.cd(this.abs(relDir)); // โฟลเดอร์ไม่มี → 550 ทาง control connection (เหตุผลเดียวกับ get)
-      return (await c.list(this.abs(relDir)))
-        .filter(f => (f.isFile || f.isDirectory) && safeName(f.name))
-        // ไม่มีเวลา (เซิร์ฟเวอร์ไม่มี MLSD) → NaN ซึ่งไม่เท่ากับ stat ใด จึงไปเทียบ hash แทน
-        .map(f => ({ rel: posix.join(relDir, f.name), isDir: f.isDirectory, stat: { mtime: f.modifiedAt?.getTime() ?? NaN, size: f.size } }));
+      const out: RemoteEntry[] = [];
+      for (const f of await c.list(this.abs(relDir))) {
+        if (!(f.isFile || f.isDirectory) || !safeName(f.name)) continue;
+        const rel = posix.join(relDir, f.name);
+        // ไม่มีเวลา (เซิร์ฟเวอร์ไม่มี MLSD): stat ทีละไฟล์ให้ได้ค่าเดียวกับ stat ไม่งั้น sync จะเห็นว่าเปลี่ยนทุกรอบ
+        const stat = f.modifiedAt || f.isDirectory ? { mtime: toSeconds(f.modifiedAt?.getTime() ?? 0), size: f.size } : await this.statOf(c, this.abs(rel));
+        if (stat) out.push({ rel, isDir: f.isDirectory, stat });
+      }
+      return out;
     });
   }
 
