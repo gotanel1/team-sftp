@@ -92,7 +92,7 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 ## Security
 
 - On the first connection Team SFTP remembers the server's host key. If it changes later, Team SFTP refuses to connect, because someone may be intercepting the connection. If you changed servers on purpose, run **Forget Host Key**.
-- FTPS works the same way: many FTP servers use a self-signed certificate or one issued for another name, so Team SFTP doesn't check it against certificate authorities. Instead it remembers the certificate's fingerprint on the first connection and refuses to connect (before sending the password) if it changes. **Forget Host Key** clears these too.
+- FTPS works the same way: many FTP servers use a self-signed certificate or one issued for another name, so Team SFTP doesn't check it against certificate authorities. Instead it remembers the certificate's fingerprint on the first connection and refuses to connect (before sending the password) if it changes. Every data connection (file transfers and listings) must either resume that verified TLS session or present the same certificate, otherwise the transfer is aborted before any data is used. **Forget Host Key** clears these too.
 - Plain FTP (`"secure": false`) sends the password and every file unencrypted. Use it only when the server can't do FTPS or SFTP.
 - Passwords go to VS Code secret storage, never to files. `sftp.json` refuses a `password` key.
 - File names that come from the server are checked, so they can't write outside your workspace.
