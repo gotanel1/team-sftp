@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+- **Team SFTP: Forget Password.** New command to clear the saved password for the current workspace from VS Code secret storage.
+- **Scoped Forget Host Key.** Pick a specific server fingerprint to forget (with the current workspace highlighted) or forget all saved keys at once.
+- **Cancellable bulk operations & resilient folder walks.** Upload, Sync Folder and Download Folder can now be cancelled from the progress notification, skip unreadable remote subdirectories instead of aborting, report deleted-only sync results, and skip empty download confirmations.
+- **Read-only diff & smarter 2-way merge.** Conflict diffs open the server copy read-only without leaving temp files on disk. Merging without a sync base now conflicts only differing sections instead of wrapping the whole file, and files with unresolved conflict markers stay flagged in the status bar until fixed.
+- **Lighter Watcher & full Status Bar resolution.** The watcher now checks only open editor tabs (`stat` first, avoiding extra reads and FTP data connections). Clicking the status bar (or running **Resolve Conflicts**) also handles files changed on the server, and dismissing a watcher alert clears its badge.
+- **Leading-slash `ignore` patterns.** Root-anchored patterns like `/vendor` match only from the workspace root.
+- **Welcome view & quieter inactive workspaces.** Remote Explorer shows a setup button when `.vscode/sftp.json` is missing, tracks config changes live, and never prompts for a password on save when `sftp.json` is absent, `uploadOnSave` is `false`, or a file is ignored.
+- **Security:** Automatically writes an Apache `.htaccess` deny file inside `.sftp-meta/` to block webroot access (on Nginx, add `location ~ /\.sftp-meta { deny all; }`). Hardened SSH host-key and FTPS control/data certificate pinning to reject missing fingerprints and inspect already-connected TLS sockets.
+- **Fixed:** SFTP uploads now preserve existing Linux file permissions (e.g. `0755`, `0600`), handle new files on servers without `posix-rename`, and serialize operations on one connection so disconnects never hang pending work or reconnect after close.
+- **Fixed:** Eliminated deadlocks when resolving conflicts, downloading, or saving while a conflict notification is open; suppressed duplicate prompts for the same file; and corrected confirmation wording for deleted-file conflicts.
+- **Fixed:** Remote Explorer errors (wrong password, host-key mismatch, TLS failure, wrong port) now show guided messages and clear stale passwords; right-click Upload saves dirty editors first and reports missing local files clearly; opening non-text files from Remote Explorer uses VS Code's default viewer.
+- **Fixed:** FTP/FTPS servers that reject `MLST` or return incomplete facts fall back cleanly to `SIZE`/`MDTM`; local sync bases are written atomically and hash-verified before merges.
+
 ## 0.2.1
 
 - **Search is faster to use.** The search box opens at once and fills in while the server is read, shallow folders first, so you can search before it finishes. The title shows which folder is being read. The finished list is saved for the workspace, so the next search is instant, even after restarting VS Code. Pick **โหลดรายการไฟล์ใหม่** to read it again.
