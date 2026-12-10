@@ -24,6 +24,11 @@ export function parseConfig(text: string): Config {
   }
   if ('password' in raw) throw new Error('อย่าใส่ "password" ใน sftp.json ให้ใช้ privateKeyPath หรือเว้นไว้ แล้วระบบจะถามรหัสผ่านและเก็บใน SecretStorage ให้');
   if (raw.protocol !== undefined && raw.protocol !== 'sftp') throw new Error('รองรับเฉพาะ protocol "sftp"');
+  const bad = (k: string, what: string) => { throw new Error(`sftp.json: "${k}" ต้องเป็น ${what}`); };
+  if (raw.ignore !== undefined && !(Array.isArray(raw.ignore) && raw.ignore.every((x: unknown) => typeof x === 'string'))) bad('ignore', 'array ของ string');
+  if (raw.port !== undefined && !(Number.isInteger(raw.port) && raw.port >= 1 && raw.port <= 65535)) bad('port', 'จำนวนเต็ม 1-65535');
+  if (raw.uploadOnSave !== undefined && typeof raw.uploadOnSave !== 'boolean') bad('uploadOnSave', 'true หรือ false');
+  for (const k of ['privateKeyPath', 'user']) if (raw[k] !== undefined && typeof raw[k] !== 'string') bad(k, 'string');
   return {
     host: raw.host,
     port: raw.port ?? 22,

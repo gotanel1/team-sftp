@@ -38,6 +38,9 @@ describe('decide', () => {
     expect(decide({ base, remote: moved, remoteHash: 'R', meta: { hash: 'Q', user: 'สมชาย', time: 5 }, localHash: 'L' }))
       .toEqual({ kind: 'conflict', reason: 'changed' });
   });
+  it('ไฟล์จริงชนะ meta เก่า: เนื้อหาเท่า base แม้ meta.hash ไม่ตรง → upload', () => {
+    expect(decide({ base, remote: moved, remoteHash: 'B', meta: { hash: 'X', user: 'a', time: 1 }, localHash: 'L' })).toEqual({ kind: 'upload' });
+  });
   it('ไม่มี base ยังไม่มี hash → needHash', () => {
     expect(decide({ remote: moved, localHash: 'L' })).toEqual({ kind: 'needHash' });
   });

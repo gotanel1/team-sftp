@@ -24,4 +24,19 @@ describe('parseConfig', () => {
     expect(() => parseConfig(JSON.stringify({ ...ok, protocol: 'ftp' }))).toThrow(/sftp/);
   });
   it('JSON ผิด', () => expect(() => parseConfig('{')).toThrow(/JSON/));
+  it('ignore ต้องเป็น array ของ string', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, ignore: 'node_modules' }))).toThrow('sftp.json: "ignore" ต้องเป็น array ของ string');
+    expect(() => parseConfig(JSON.stringify({ ...ok, ignore: 5 }))).toThrow('sftp.json: "ignore" ต้องเป็น array ของ string');
+  });
+  it('port ต้องเป็นจำนวนเต็ม 1-65535', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, port: '22' }))).toThrow(/sftp.json: "port"/);
+    expect(() => parseConfig(JSON.stringify({ ...ok, port: 0 }))).toThrow(/sftp.json: "port"/);
+  });
+  it('uploadOnSave ต้องเป็น boolean', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, uploadOnSave: 'false' }))).toThrow(/sftp.json: "uploadOnSave"/);
+  });
+  it('privateKeyPath และ user ต้องเป็น string', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, privateKeyPath: 1 }))).toThrow(/sftp.json: "privateKeyPath"/);
+    expect(() => parseConfig(JSON.stringify({ ...ok, user: 1 }))).toThrow(/sftp.json: "user"/);
+  });
 });
