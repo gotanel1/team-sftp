@@ -3,7 +3,7 @@ import { join, posix } from 'node:path';
 import { minimatch } from 'minimatch';
 import { Base, FileStat, Meta, isRemoteChanged, sha1 } from './conflict';
 import { META_DIR } from './meta';
-import { TMP_EXT, type Remote } from './remote';
+import { TMP_EXT, type RemoteFs } from './remote';
 import type { Ctx } from './transfer';
 
 export type Action = 'upload' | 'download' | 'conflict' | 'deleted' | 'skip';
@@ -48,7 +48,7 @@ export async function walkLocal(root: string, ignored: (rel: string) => boolean,
   return out;
 }
 
-export async function walkRemote(remote: Remote, ignored: (rel: string) => boolean, dir = '', out = new Map<string, FileStat>()) {
+export async function walkRemote(remote: RemoteFs, ignored: (rel: string) => boolean, dir = '', out = new Map<string, FileStat>()) {
   for (const e of await remote.list(dir)) {
     if (ignored(e.rel)) continue;
     if (e.isDir) await walkRemote(remote, ignored, e.rel, out);

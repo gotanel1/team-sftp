@@ -14,18 +14,34 @@ export interface ConnectOptions {
 
 export interface RemoteEntry { rel: string; isDir: boolean; stat: FileStat }
 
+/** สิ่งที่ส่วนอื่นใช้คุยกับเซิร์ฟเวอร์ มีสองตัว: Remote (SFTP) และ FtpRemote (FTP/FTPS) */
+export interface RemoteFs {
+  onOffline?: (offline: boolean) => void;
+  stat(rel: string): Promise<FileStat | undefined>;
+  /** ไฟล์ไม่มี → error ที่ readMeta รู้จัก (code 2/ENOENT ของ SFTP, 550 ของ FTP) */
+  get(rel: string): Promise<Buffer>;
+  /** อัปโหลดเป็น .sftp-tmp ก่อน เรียก beforeRename (โยน error เพื่อยกเลิก) แล้วค่อย rename ทับ คืน stat หลัง rename */
+  putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat>;
+  writeFile(rel: string, data: Buffer): Promise<void>;
+  delete(rel: string): Promise<void>;
+  list(relDir: string): Promise<RemoteEntry[]>;
+  end(): Promise<void>;
+}
+
 export const TMP_EXT = '.sftp-tmp';
 
 const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCONN', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ERR_NOT_CONNECTED',
   'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'ENETDOWN']); // เน็ตหลุด/DNS ล้ม: ต่อใหม่ได้เมื่อเน็ตกลับมา
-// ข้อความ connection หลุดของ ssh2-sftp-client/ssh2 ซึ่งขึ้นต้นหลัง "name: " เสมอ จึงไม่ไปตรงกับชื่อไฟล์ใน path
-const RETRY_TEXT = /(^|: )(No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b/i;
-const isRetryable = (e: any) => RETRY_CODES.has(e?.code) || RETRY_TEXT.test(String(e?.message ?? e));
+// ข้อความ connection หลุดของ ssh2-sftp-client/ssh2 ซึ่งขึ้นต้นหลัง "name: " เสมอ และของ basic-ftp ซึ่งเป็นข้อความทั้งก้อน (reply ของ FTP ขึ้นต้นด้วยเลข)
+// จึงไม่ไปตรงกับชื่อไฟล์ใน path
+const RETRY_TEXT = /(^|: )((No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b|Client is closed|Server sent FIN packet|Server closed connection unexpectedly|Socket closed due to transmission error|Timeout (\((control|data) socket\)|when trying to open data connection))/i;
+/** retry เฉพาะ error ของ connection (ต่อใหม่แล้วอาจหาย) รวม FTP 421 (เซิร์ฟเวอร์ปิด connection) ส่วน 530/550 ฯลฯ ไม่ retry */
+export const isRetryable = (e: any) => RETRY_CODES.has(e?.code) || e?.code === 421 || RETRY_TEXT.test(String(e?.message ?? e));
 
 // ชื่อจากเซิร์ฟเวอร์เชื่อไม่ได้: ห้ามมีตัวแบ่ง path หรือชี้ขึ้นไปนอกโฟลเดอร์
-const safeName = (n: string) => n !== '' && n !== '.' && n !== '..' && !/[/\\]/.test(n);
+export const safeName = (n: string) => n !== '' && n !== '.' && n !== '..' && !/[/\\]/.test(n);
 
-export class Remote {
+export class Remote implements RemoteFs {
   private conn?: Promise<SftpClient>;
   onOffline?: (offline: boolean) => void;
 

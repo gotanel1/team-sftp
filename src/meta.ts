@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { Meta } from './conflict';
-import type { Remote } from './remote';
+import type { RemoteFs } from './remote';
 
 export const META_DIR = '.sftp-meta';
 export const metaRel = (rel: string) => posix.join(META_DIR, `${rel}.json`);
@@ -9,16 +9,16 @@ export const metaRel = (rel: string) => posix.join(META_DIR, `${rel}.json`);
 const isMeta = (m: any): m is Meta =>
   typeof m?.hash === 'string' && typeof m.user === 'string' && Number.isFinite(m.time);
 
-export async function readMeta(remote: Remote, rel: string): Promise<Meta | undefined> {
+export async function readMeta(remote: RemoteFs, rel: string): Promise<Meta | undefined> {
   try {
     const m = JSON.parse((await remote.get(metaRel(rel))).toString('utf8'));
     return isMeta(m) ? m : undefined;
   } catch (e: any) {
     if (e instanceof SyntaxError) return undefined; // meta เสีย ถือว่าไม่มี
-    if (e?.code === 2 || e?.code === 'ENOENT') return undefined; // ยังไม่มี meta (2 = SFTP NO_SUCH_FILE)
+    if (e?.code === 2 || e?.code === 'ENOENT' || e?.code === 550) return undefined; // ยังไม่มี meta (2 = SFTP NO_SUCH_FILE, 550 = FTP)
     throw e;
   }
 }
 
-export const writeMeta = (remote: Remote, rel: string, meta: Meta) =>
+export const writeMeta = (remote: RemoteFs, rel: string, meta: Meta) =>
   remote.writeFile(metaRel(rel), Buffer.from(JSON.stringify(meta)));

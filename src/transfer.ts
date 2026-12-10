@@ -1,9 +1,9 @@
 import { Conflict, FileStat, decide, sha1 } from './conflict';
 import { readMeta, writeMeta } from './meta';
-import type { Remote } from './remote';
+import type { RemoteFs } from './remote';
 import type { BaseStore } from './baseStore';
 
-export interface Ctx { remote: Remote; bases: BaseStore; user: string; now?: () => number }
+export interface Ctx { remote: RemoteFs; bases: BaseStore; user: string; now?: () => number }
 
 export class RaceError extends Error {}
 
