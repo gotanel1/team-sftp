@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { tryUpload, forceUpload, download, commit, RaceError } from '../../src/transfer';
 import { readMeta } from '../../src/meta';
-import { enabled, makeUser, newRoot } from './helpers';
+import { sha1 } from '../../src/conflict';
+import { enabled, makeUser, newRoot, setMtime } from './helpers';
 
 const buf = (s: string) => Buffer.from(s);
 
@@ -28,8 +29,12 @@ describe.skipIf(!enabled)('transfer', () => {
     const root = newRoot();
     const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
     await tryUpload(A, 'x.txt', buf('aaaa'));
+    const seen = (await A.bases.get('x.txt'))!;
     await download(B, 'x.txt');
     await tryUpload(B, 'x.txt', buf('bbbb'));
+    // บังคับ mtime ให้เท่าของ A: รอให้ลงวินาทีเดียวกันเองไม่แน่นอน และย้อนเวลาด้วยการอัปโหลดซ้ำไม่ได้
+    await setMtime(B.remote.abs('x.txt'), seen.mtime);
+    expect(await A.remote.stat('x.txt')).toEqual({ mtime: seen.mtime, size: seen.size });
     expect((await tryUpload(A, 'x.txt', buf('cccc'))).kind).toBe('conflict');
   });
 
@@ -63,6 +68,36 @@ describe.skipIf(!enabled)('transfer', () => {
     await tryUpload(B, 'x.txt', buf('B changed it'));
     await expect(commit(A, 'x.txt', buf('A'), seen)).rejects.toBeInstanceOf(RaceError);
     expect((await A.remote.get('x.txt')).toString()).toBe('B changed it');
+  });
+
+  it('ชน RaceError แล้วตรวจใหม่เจอ conflict → base และ meta ไม่เปลี่ยน', async () => {
+    const root = newRoot();
+    const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
+    await tryUpload(A, 'x.txt', buf('one'));
+    await download(B, 'x.txt');
+    const baseBefore = await A.bases.get('x.txt');
+    const put = A.remote.putAtomic.bind(A.remote);
+    A.remote.putAtomic = (rel, data, beforeRename) => put(rel, data, async () => {
+      await tryUpload(B, rel, buf('B changed it')); // B อัปโหลดแทรกตอน A กำลังจะ rename
+      await beforeRename();
+    });
+    const r = await tryUpload(A, 'x.txt', buf('A edit'));
+    expect(r).toMatchObject({ kind: 'conflict', decision: { reason: 'changed', user: 'B' } });
+    expect(await A.bases.get('x.txt')).toEqual(baseBefore);
+    expect(await readMeta(A.remote, 'x.txt')).toMatchObject({ user: 'B', hash: sha1(buf('B changed it')) });
+    expect((await A.remote.get('x.txt')).toString()).toBe('B changed it');
+  });
+
+  it('ชน RaceError ทุกครั้ง → เลิกหลังลอง 3 ครั้ง', async () => {
+    const A = await makeUser(newRoot(), 'A');
+    let puts = 0;
+    const put = A.remote.putAtomic.bind(A.remote);
+    A.remote.putAtomic = (rel, data) => put(rel, data, async () => { puts++; throw new RaceError('x'); });
+    await expect(tryUpload(A, 'x.txt', buf('a'))).rejects.toThrow('x.txt ถูกเปลี่ยนบนเซิร์ฟเวอร์ตลอดเวลา');
+    expect(puts).toBe(3);
+    puts = 0;
+    await expect(forceUpload(A, 'x.txt', buf('a'))).rejects.toThrow('x.txt ถูกเปลี่ยนบนเซิร์ฟเวอร์ตลอดเวลา');
+    expect(puts).toBe(3);
   });
 
   it('forceUpload เขียนทับได้', async () => {
