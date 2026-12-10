@@ -10,3 +10,4 @@ First release.
 - Sync Folder, Download Folder, Upload File and Download File.
 - A watcher for open files and a Remote Explorer view.
 - Host key check on first connection, and password storage in VS Code secret storage.
+- FTP and FTPS (`"protocol": "ftp"`). FTPS (explicit TLS) is the default and its certificate is remembered on first connection like an SSH host key; `"secure": false` allows plain FTP with a warning.

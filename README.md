@@ -1,6 +1,6 @@
 # Team SFTP
 
-SFTP upload and download for teams that edit files on the same server. Before every upload, Team SFTP checks whether a teammate changed the file since you last synced it. If they did, it stops and lets you compare, merge, overwrite or cancel, so nobody's work is lost by accident.
+SFTP and FTP/FTPS upload and download for teams that edit files on the same server. Before every upload, Team SFTP checks whether a teammate changed the file since you last synced it. If they did, it stops and lets you compare, merge, overwrite or cancel, so nobody's work is lost by accident.
 
 > The extension's messages are in Thai.
 
@@ -21,7 +21,7 @@ SFTP upload and download for teams that edit files on the same server. Before ev
 
 ## Requirements
 
-- An SFTP server you can reach over SSH.
+- An SFTP server you can reach over SSH, or an FTP server (FTPS recommended, see [FTP and FTPS](#ftp-and-ftps)).
 - **Every teammate needs Team SFTP.** It records who uploaded each file in a `.sftp-meta/` folder under `remotePath`. Uploads made with other tools are still detected as conflicts, but the editor's name is shown as unknown.
 
 ## Getting started
@@ -48,15 +48,34 @@ SFTP upload and download for teams that edit files on the same server. Before ev
 | Key | Required | Default | Meaning |
 |---|---|---|---|
 | `host` | yes | | Server name or IP |
-| `username` | yes | | SSH user |
+| `username` | yes | | SSH or FTP user |
 | `remotePath` | yes | | Folder on the server that matches the workspace root |
-| `port` | | `22` | SSH port |
-| `privateKeyPath` | | | Path to your private key (`~` and paths relative to the workspace work). Leave it out to use a password |
+| `protocol` | | `"sftp"` | `"sftp"` or `"ftp"` |
+| `port` | | `22` (sftp), `21` (ftp) | Server port |
+| `secure` | | `true` | FTP only. `true` = FTPS (explicit TLS, `AUTH TLS`). `false` = plain FTP, unencrypted |
+| `privateKeyPath` | | | SFTP only. Path to your private key (`~` and paths relative to the workspace work). Leave it out to use a password |
 | `uploadOnSave` | | `true` | Upload when you save |
 | `ignore` | | | Extra names or globs to skip, e.g. `node_modules`, `*.log`, `dist/`. `.vscode`, `.git` and `.sftp-meta` are always skipped |
 | `user` | | `git config user.name` | The name teammates see in conflict messages |
 
-Passwords are never stored in `sftp.json`. If you don't set `privateKeyPath`, Team SFTP asks once and keeps the password in VS Code's secret storage.
+Passwords are never stored in `sftp.json`. If you don't set `privateKeyPath`, Team SFTP asks once and keeps the password in VS Code's secret storage. Other keys, such as `name`, `useTempFile` or `openSsh` from other SFTP extensions, are ignored, so an existing `sftp.json` usually works as is.
+
+### FTP and FTPS
+
+Set `"protocol": "ftp"`. Team SFTP then uses FTPS (FTP over TLS, `AUTH TLS` on port 21) by default:
+
+```json
+{
+  "host": "203.0.113.10",
+  "protocol": "ftp",
+  "port": 21,
+  "username": "user",
+  "remotePath": "/httpdocs",
+  "uploadOnSave": false
+}
+```
+
+Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If the server has no TLS, connecting fails with a hint; only then set `"secure": false`, and Team SFTP warns that the password and files travel unencrypted.
 
 ## Commands
 
@@ -68,11 +87,13 @@ Passwords are never stored in `sftp.json`. If you don't set `privateKeyPath`, Te
 | Team SFTP: Sync Folder | Two-way sync of the whole project |
 | Team SFTP: Download Folder | Download every file and create sync bases |
 | Team SFTP: Resolve Conflicts | Go through files with conflicts or failed uploads |
-| Team SFTP: Forget Host Key | Forget the saved server fingerprints (use after a planned server change) |
+| Team SFTP: Forget Host Key | Forget the saved server fingerprints, SSH host keys and FTPS certificates (use after a planned server change) |
 
 ## Security
 
 - On the first connection Team SFTP remembers the server's host key. If it changes later, Team SFTP refuses to connect, because someone may be intercepting the connection. If you changed servers on purpose, run **Forget Host Key**.
+- FTPS works the same way: many FTP servers use a self-signed certificate or one issued for another name, so Team SFTP doesn't check it against certificate authorities. Instead it remembers the certificate's fingerprint on the first connection and refuses to connect (before sending the password) if it changes. **Forget Host Key** clears these too.
+- Plain FTP (`"secure": false`) sends the password and every file unencrypted. Use it only when the server can't do FTPS or SFTP.
 - Passwords go to VS Code secret storage, never to files. `sftp.json` refuses a `password` key.
 - File names that come from the server are checked, so they can't write outside your workspace.
 
@@ -85,7 +106,8 @@ Passwords are never stored in `sftp.json`. If you don't set `privateKeyPath`, Te
 - The list of conflicts and failed uploads is lost when VS Code closes. The next save checks the file again, so nothing is overwritten.
 - Uploading to a symlinked file replaces the link with a regular file.
 - On Windows, server files whose names differ only in letter case map to the same local file.
-- SFTP only. FTP isn't supported.
+- FTPS means explicit TLS (`AUTH TLS`). Implicit FTPS (usually port 990) isn't supported.
+- Over FTP, Team SFTP runs one command at a time on a single connection, so Sync Folder and Download Folder are slower than over SFTP.
 
 ## License
 

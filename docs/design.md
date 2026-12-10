@@ -8,10 +8,10 @@ VS Code extension สำหรับอัปโหลด/ดาวน์โห�
 - **ผู้ใช้:** ทุกคนในทีมใช้ extension นี้ (ไม่มีเครื่องมืออื่นปน)
 - **วิธีกันทับ:** ตรวจตอนอัปโหลด → diff / merge / เขียนทับ / ยกเลิก ไม่มีการล็อกไฟล์
 - **v1:** `sftp.json`, upload on save + conflict check, download, sync ทั้งโฟลเดอร์, Remote Explorer, แจ้งเตือนไฟล์เปลี่ยนบนเซิร์ฟเวอร์
-- **Non-goals v1:** หลาย profile, ล็อกไฟล์, FTP แบบไม่เข้ารหัส, sync การลบไฟล์
+- **Non-goals v1:** หลาย profile, ล็อกไฟล์, sync การลบไฟล์ (FTP เพิ่มทีหลังตามคำขอ ดู Decision Log)
 
 ## Assumptions
-1. ทีมไม่เกิน ~10 คน, เซิร์ฟเวอร์ Linux ที่มี SSH/SFTP
+1. ทีมไม่เกิน ~10 คน, เซิร์ฟเวอร์ Linux ที่มี SSH/SFTP หรือ FTP/FTPS
 2. โปรเจกต์ไม่เกินหลักพันไฟล์ เช็ก conflict ต่อการ save หนึ่งครั้ง < 1 วินาที
 3. ใช้ SSH key เป็นหลัก รหัสผ่านเก็บใน VS Code SecretStorage ไม่เขียนลงไฟล์
 4. Watcher เช็กเฉพาะไฟล์ที่เปิดอยู่ ตอนเปิดไฟล์และทุก 30 วินาที
@@ -19,12 +19,13 @@ VS Code extension สำหรับอัปโหลด/ดาวน์โห�
 6. Merge ได้เฉพาะไฟล์ข้อความ ไฟล์ binary มีแค่ดู/เขียนทับ/ยกเลิก
 
 ## Architecture
-TypeScript + VS Code Extension API · dependencies: `ssh2-sftp-client`, `node-diff3`
+TypeScript + VS Code Extension API · dependencies: `ssh2-sftp-client`, `basic-ftp`, `node-diff3`
 
 | Module | หน้าที่ |
 |---|---|
 | `config.ts` | อ่าน/ตรวจ `.vscode/sftp.json`, ดึงรหัสผ่านจาก SecretStorage |
 | `connection.ts` | การเชื่อมต่อ SFTP ตัวเดียว, ต่อใหม่ให้เอง |
+| `ftpRemote.ts` | แบบเดียวกันสำหรับ FTP/FTPS (interface `RemoteFs` เดียวกัน) |
 | `baseStore.ts` | base ต่อไฟล์ (เนื้อหา + mtime/size/hash ตอน sync ล่าสุด) ใน `context.storageUri` |
 | `meta.ts` | `<remotePath>/.sftp-meta/<path>.json` = `{hash, user, time}` ชื่อผู้ใช้จาก `git config user.name` หรือ `sftp.json` |
 | `conflict.ts` | ฟังก์ชัน pure: (base, remote stat, remote hash, meta) → clean / conflict(ใคร, เมื่อไร) + 3-way merge |
@@ -81,7 +82,7 @@ TypeScript + VS Code Extension API · dependencies: `ssh2-sftp-client`, `node-di
 
 ## Testing
 - **Unit:** `conflict.ts` ทุกกรณีในตาราง + merge
-- **Integration:** SFTP server ใน Docker (`atmoz/sftp`) จำลอง 2 คน: conflict, merge แล้วอัปโหลด, อัปโหลดล้มกลางทาง
+- **Integration:** SFTP server ใน Docker (`atmoz/sftp`) จำลอง 2 คน: conflict, merge แล้วอัปโหลด, อัปโหลดล้มกลางทาง ชุดเดียวกันรันกับ ProFTPD + FTPS ใน Docker ด้วย
 - **Smoke:** `@vscode/test-electron` save → อัปโหลดจริง
 
 ## Decision Log
@@ -99,3 +100,6 @@ TypeScript + VS Code Extension API · dependencies: `ssh2-sftp-client`, `node-di
 | ไม่ sync การลบใน v1 | ลบตามกันอัตโนมัติ | ลบผิดกู้ยาก |
 | สรุปรายการก่อน sync | sync เลย | เห็นก่อนว่าจะเกิดอะไร |
 | meta ไม่บันทึกว่าเป็นการเขียนทับ (ต่างจากตาราง Conflict ด้านบน) | เพิ่ม field `overwrite` ใน meta | meta บันทึกคนอัปโหลดล่าสุดเสมอ รวมถึงตอนเขียนทับ ซึ่งพอให้คนถัดไปรู้ว่าใครแก้ field เพิ่มไม่มีใครใช้ |
+| เพิ่ม FTP/FTPS (`"protocol": "ftp"`) | SFTP อย่างเดียว | ผู้ใช้ขอ: เซิร์ฟเวอร์ Plesk ของทีมปิด SFTP ของ user นี้ และอยากใช้ `sftp.json` เดิมได้เลย ทุกส่วนคุยผ่าน interface `RemoteFs` กฎเดิมใช้ครบ (ไฟล์จริงตัดสิน, temp → stat ซ้ำ → rename, ชื่อจากเซิร์ฟเวอร์ผ่าน safeName, retry เฉพาะ connection) |
+| FTP เป็น FTPS (AUTH TLS) โดย default, `"secure": false` ได้แต่เตือน | FTP ธรรมดาเป็น default | FTP ธรรมดาส่งรหัสผ่านเป็นข้อความ เซิร์ฟเวอร์ของทีมรองรับ AUTH TLS อยู่แล้ว |
+| FTPS จำ fingerprint ใบรับรองแบบ TOFU เหมือน host key ของ SSH และตรวจก่อน login | ตรวจกับ CA / ไม่ตรวจ | ใบรับรองของ hosting มัก self-signed หรือออกให้ชื่ออื่นที่ไม่ใช่ IP ตรวจแบบ CA จะต่อไม่ได้ ไม่ตรวจเลยเท่ากับไม่กัน MITM ตรวจก่อน login เพื่อไม่ส่งรหัสผ่านให้เครื่องปลอม |
