@@ -1,9 +1,11 @@
 import * as vscode from 'vscode';
+import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { Config } from './config';
 import { FileStat, describeConflict, sha1 } from './conflict';
 import { hasMarkers, isBinary, merge3 } from './merge';
+import { TMP_EXT } from './remote';
 import { ConflictResult, Ctx, Fetched, fetchRemote, forceUpload, saveLocal, tryUpload } from './transfer';
 
 export interface App {
@@ -46,7 +48,18 @@ export async function readLocal(uri: vscode.Uri): Promise<Buffer | undefined> {
 /** ทางเดียวที่เขียนไฟล์ในเครื่องจากเซิร์ฟเวอร์: ไม่เขียนทับ editor ที่ยังไม่ save และขยับ base หลังเขียนสำเร็จเท่านั้น */
 export async function writeLocal(a: App, rel: string, uri: vscode.Uri, content: Uint8Array, remote: Fetched): Promise<void> {
   if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel));
-  await saveLocal(a.ctx, rel, remote, () => vscode.workspace.fs.writeFile(uri, content)); // ไม่ทำให้เกิด onDidSave
+  await saveLocal(a.ctx, rel, remote, async () => {
+    // เขียนลง temp แล้ว rename ทับ: เขียนพังกลางทาง (disk เต็ม) ไฟล์เดิมยังอยู่ครบ ไม่ใช่ไฟล์ขาดที่ sync จะอัปโหลดขึ้นไป
+    const tmp = vscode.Uri.file(`${uri.fsPath}.${randomBytes(4).toString('hex')}${TMP_EXT}`);
+    try {
+      await vscode.workspace.fs.writeFile(tmp, content); // ไม่ทำให้เกิด onDidSave
+      if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel)); // ตรวจซ้ำ: อาจเริ่มพิมพ์ระหว่างเขียน temp
+      await vscode.workspace.fs.rename(tmp, uri, { overwrite: true });
+    } catch (e) {
+      await Promise.resolve(vscode.workspace.fs.delete(tmp)).catch(() => {});
+      throw e;
+    }
+  });
   a.changed.delete(rel);
 }
 
@@ -109,7 +122,12 @@ async function mergeFlow(a: App, rel: string, uri: vscode.Uri, theirs: Buffer, r
   const ours = Buffer.from(await vscode.workspace.fs.readFile(uri)); // อ่านใหม่: ระหว่างรอกดปุ่มอาจ save เพิ่มไปแล้ว
   const base = (await a.ctx.bases.content(rel))?.toString('utf8') ?? ''; // ไม่มี base = merge แบบ 2 ฝั่ง
   const m = merge3(base, ours.toString('utf8'), theirs.toString('utf8'), user ?? 'เซิร์ฟเวอร์');
-  await writeLocal(a, rel, uri, Buffer.from(m.text), { stat: remoteStat, data: theirs }); // ของบนเซิร์ฟเวอร์เป็น base ใหม่หลังเขียนเสร็จ
+  try {
+    await writeLocal(a, rel, uri, Buffer.from(m.text), { stat: remoteStat, data: theirs }); // ของบนเซิร์ฟเวอร์เป็น base ใหม่หลังเขียนเสร็จ
+  } catch (e) {
+    if (e instanceof DirtyError) { a.pending.add(rel); a.refreshStatus(); } // ยังค้าง conflict อยู่ ให้เห็นใน status bar
+    throw e;
+  }
   a.pending.delete(rel);
   a.refreshStatus();
   if (m.conflict) {
