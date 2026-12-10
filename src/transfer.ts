@@ -1,0 +1,65 @@
+import { Conflict, FileStat, decide, sha1 } from './conflict';
+import { readMeta, writeMeta } from './meta';
+import type { Remote } from './remote';
+import type { BaseStore } from './baseStore';
+
+export interface Ctx { remote: Remote; bases: BaseStore; user: string; now?: () => number }
+
+export class RaceError extends Error {}
+
+export type ConflictResult = { kind: 'conflict'; decision: Conflict; remoteStat?: FileStat; remoteContent?: Buffer };
+export type UploadResult = { kind: 'uploaded'; metaFailed?: boolean } | ConflictResult;
+
+export async function tryUpload(ctx: Ctx, rel: string, local: Buffer): Promise<UploadResult> {
+  const base = await ctx.bases.get(rel);
+  const remoteStat = await ctx.remote.stat(rel);
+  const meta = await readMeta(ctx.remote, rel);
+  const localHash = sha1(local);
+  let d = decide({ base, remote: remoteStat, meta, localHash });
+  let remoteContent: Buffer | undefined;
+  if (d.kind === 'needHash') {
+    remoteContent = await ctx.remote.get(rel);
+    d = decide({ base, remote: remoteStat, meta, localHash, remoteHash: sha1(remoteContent) });
+  }
+  if (d.kind === 'conflict') return { kind: 'conflict', decision: d, remoteStat, remoteContent };
+  if (d.kind === 'needHash') throw new Error('unreachable: needHash after hashing');
+  try {
+    return await commit(ctx, rel, local, remoteStat);
+  } catch (e) {
+    if (e instanceof RaceError) return tryUpload(ctx, rel, local); // ตรวจใหม่ทั้งหมด
+    throw e;
+  }
+}
+
+/** อัปโหลดจริง: ถ้าไฟล์บนเซิร์ฟเวอร์ไม่ตรงกับ expected ตอนจะ rename จะโยน RaceError */
+export async function commit(ctx: Ctx, rel: string, local: Buffer, expected: FileStat | undefined): Promise<UploadResult> {
+  const stat = await ctx.remote.putAtomic(rel, local, async () => {
+    const now = await ctx.remote.stat(rel);
+    if (now?.mtime !== expected?.mtime || now?.size !== expected?.size) throw new RaceError(`${rel} เปลี่ยนระหว่างอัปโหลด`);
+  });
+  await ctx.bases.set(rel, stat, local);
+  try {
+    await writeMeta(ctx.remote, rel, { hash: sha1(local), user: ctx.user, time: (ctx.now ?? Date.now)() });
+    return { kind: 'uploaded' };
+  } catch {
+    return { kind: 'uploaded', metaFailed: true };
+  }
+}
+
+export async function forceUpload(ctx: Ctx, rel: string, local: Buffer): Promise<UploadResult> {
+  for (;;) {
+    try {
+      return await commit(ctx, rel, local, await ctx.remote.stat(rel));
+    } catch (e) {
+      if (!(e instanceof RaceError)) throw e;
+    }
+  }
+}
+
+export async function download(ctx: Ctx, rel: string): Promise<Buffer> {
+  const stat = await ctx.remote.stat(rel);
+  if (!stat) throw new Error(`ไม่มีไฟล์ ${rel} บนเซิร์ฟเวอร์`);
+  const data = await ctx.remote.get(rel);
+  await ctx.bases.set(rel, stat, data);
+  return data;
+}
