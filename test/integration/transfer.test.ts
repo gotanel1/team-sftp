@@ -1,10 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { tryUpload, forceUpload, download, commit, RaceError } from '../../src/transfer';
+import { tryUpload, forceUpload, fetchRemote, commit, RaceError } from '../../src/transfer';
 import { readMeta } from '../../src/meta';
 import { sha1 } from '../../src/conflict';
+import type { Ctx } from '../../src/transfer';
 import { enabled, makeUser, newRoot, setMtime } from './helpers';
 
 const buf = (s: string) => Buffer.from(s);
+
+/** จำลองว่า user ดาวน์โหลดไฟล์ลงเครื่องสำเร็จ: base = ของบนเซิร์ฟเวอร์ */
+async function pull(ctx: Ctx, rel: string) {
+  const f = await fetchRemote(ctx, rel);
+  await ctx.bases.set(rel, f.stat, f.data);
+}
 
 describe.skipIf(!enabled)('transfer', () => {
   it('ไฟล์ใหม่ → อัปโหลด และเขียน meta ชื่อคนอัปโหลด', async () => {
@@ -18,7 +25,7 @@ describe.skipIf(!enabled)('transfer', () => {
     const root = newRoot();
     const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
     await tryUpload(A, 'x.txt', buf('one'));
-    await download(B, 'x.txt');
+    await pull(B, 'x.txt');
     expect((await tryUpload(B, 'x.txt', buf('two by B'))).kind).toBe('uploaded');
     const r = await tryUpload(A, 'x.txt', buf('three by A'));
     expect(r).toMatchObject({ kind: 'conflict', decision: { reason: 'changed', user: 'B' } });
@@ -30,7 +37,7 @@ describe.skipIf(!enabled)('transfer', () => {
     const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
     await tryUpload(A, 'x.txt', buf('aaaa'));
     const seen = (await A.bases.get('x.txt'))!;
-    await download(B, 'x.txt');
+    await pull(B, 'x.txt');
     await tryUpload(B, 'x.txt', buf('bbbb'));
     // บังคับ mtime ให้เท่าของ A: รอให้ลงวินาทีเดียวกันเองไม่แน่นอน และย้อนเวลาด้วยการอัปโหลดซ้ำไม่ได้
     await setMtime(B.remote.abs('x.txt'), seen.mtime);
@@ -64,7 +71,7 @@ describe.skipIf(!enabled)('transfer', () => {
     const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
     await tryUpload(A, 'x.txt', buf('one'));
     const seen = await A.remote.stat('x.txt');
-    await download(B, 'x.txt');
+    await pull(B, 'x.txt');
     await tryUpload(B, 'x.txt', buf('B changed it'));
     await expect(commit(A, 'x.txt', buf('A'), seen)).rejects.toBeInstanceOf(RaceError);
     expect((await A.remote.get('x.txt')).toString()).toBe('B changed it');
@@ -74,7 +81,7 @@ describe.skipIf(!enabled)('transfer', () => {
     const root = newRoot();
     const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
     await tryUpload(A, 'x.txt', buf('one'));
-    await download(B, 'x.txt');
+    await pull(B, 'x.txt');
     const baseBefore = await A.bases.get('x.txt');
     const put = A.remote.putAtomic.bind(A.remote);
     A.remote.putAtomic = (rel, data, beforeRename) => put(rel, data, async () => {
@@ -106,5 +113,18 @@ describe.skipIf(!enabled)('transfer', () => {
     await tryUpload(A, 'x.txt', buf('one'));
     expect((await forceUpload(B, 'x.txt', buf('forced'))).kind).toBe('uploaded');
     expect((await A.remote.get('x.txt')).toString()).toBe('forced');
+  });
+
+  it('fetchRemote ไม่แตะ base จนกว่าคนเรียกจะ set เอง', async () => {
+    const root = newRoot();
+    const A = await makeUser(root, 'A'), B = await makeUser(root, 'B');
+    await tryUpload(A, 'x.txt', buf('one'));
+    const f = await fetchRemote(B, 'x.txt');
+    expect(f.data.toString()).toBe('one');
+    expect(f.stat).toEqual(await A.remote.stat('x.txt'));
+    expect(await B.bases.get('x.txt')).toBeUndefined();
+    await B.bases.set('x.txt', f.stat, f.data);
+    expect(await B.bases.get('x.txt')).toEqual({ ...f.stat, hash: sha1(f.data) });
+    expect((await B.bases.content('x.txt'))?.toString()).toBe('one');
   });
 });

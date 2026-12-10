@@ -63,10 +63,17 @@ export async function forceUpload(ctx: Ctx, rel: string, local: Buffer): Promise
   throw busy(rel);
 }
 
-export async function download(ctx: Ctx, rel: string): Promise<Buffer> {
+export interface Fetched { stat: FileStat; data: Buffer }
+
+/** อ่านไฟล์จากเซิร์ฟเวอร์ ไม่แตะ base: คนเรียกต้องเขียนไฟล์ในเครื่องให้สำเร็จก่อนแล้วค่อย saveLocal */
+export async function fetchRemote(ctx: Ctx, rel: string): Promise<Fetched> {
   const stat = await ctx.remote.stat(rel);
   if (!stat) throw new Error(`ไม่มีไฟล์ ${rel} บนเซิร์ฟเวอร์`);
-  const data = await ctx.remote.get(rel);
-  await ctx.bases.set(rel, stat, data);
-  return data;
+  return { stat, data: await ctx.remote.get(rel) };
+}
+
+/** เขียนไฟล์ในเครื่องก่อน แล้วค่อยให้ base = ของบนเซิร์ฟเวอร์ ถ้าเขียนไม่สำเร็จ base ต้องไม่ขยับ ไม่งั้นงานในเครื่องจะดูเหมือน sync แล้ว */
+export async function saveLocal(ctx: Ctx, rel: string, remote: Fetched, write: () => PromiseLike<unknown>): Promise<void> {
+  await write();
+  await ctx.bases.set(rel, remote.stat, remote.data);
 }
