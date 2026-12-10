@@ -133,6 +133,7 @@ export function activate(context: vscode.ExtensionContext) {
           try {
             await serial(rel, () => uploadFlow(a, rel, uriOf(rel), true));
           } catch (e: any) {
+            if (e?.code === 'FileNotFound') { a.pending.delete(rel); a.unsent.delete(rel); a.refreshStatus(); continue; } // ไฟล์ถูกลบในเครื่องแล้ว
             failed.push(`${rel}: ${e?.message ?? e}`); // ไฟล์เดียวพังไม่หยุดไฟล์อื่น
           }
         }

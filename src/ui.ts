@@ -62,6 +62,7 @@ export async function writeLocal(a: App, rel: string, uri: vscode.Uri, content: 
     }
   });
   a.changed.delete(rel);
+  a.unsent.delete(rel); // ไฟล์ในเครื่องตรงกับเซิร์ฟเวอร์แล้ว ไม่มีอะไรค้างส่ง
 }
 
 export function uploaded(a: App, rel: string) {
