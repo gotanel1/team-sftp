@@ -43,6 +43,10 @@
         "title": "Team SFTP: Forget Host Key"
       },
       {
+        "command": "teamSftp.forgetPassword",
+        "title": "Team SFTP: Forget Password"
+      },
+      {
         "command": "teamSftp.refresh",
         "title": "Refresh",
         "icon": "$(refresh)"
@@ -61,6 +65,13 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "teamSftp.remote",
+        "contents": "ยังไม่มีไฟล์ .vscode/sftp.json ในโปรเจกต์นี้\n[สร้าง sftp.json](command:teamSftp.config)",
+        "when": "!teamSftp.active"
+      }
+    ],
     "menus": {
       "view/title": [
         {

@@ -3,11 +3,16 @@ import { posix } from 'node:path';
 import type { RemoteEntry } from './remote';
 import type { App } from './ui';
 
+export type AppRunner = <T>(fn: (a: App) => Promise<T>) => Promise<T | undefined>;
+
 export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry>, vscode.Disposable {
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
 
-  constructor(private app: () => Promise<App>) {}
+  constructor(
+    private run: AppRunner,
+    private isActive: () => Promise<boolean> | boolean = () => true,
+  ) {}
 
   refresh() {
     this.changed.fire();
@@ -28,9 +33,12 @@ export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry>, vscode.
   }
 
   async getChildren(e?: RemoteEntry): Promise<RemoteEntry[]> {
-    const a = await this.app();
-    return (await a.ctx.remote.list(e?.rel ?? ''))
-      .filter(x => !a.ignored(x.rel))
-      .sort((x, y) => Number(y.isDir) - Number(x.isDir) || x.rel.localeCompare(y.rel));
+    if (!(await this.isActive())) return [];
+    const items = await this.run(async a =>
+      (await a.ctx.remote.list(e?.rel ?? ''))
+        .filter(x => !a.ignored(x.rel))
+        .sort((x, y) => Number(y.isDir) - Number(x.isDir) || x.rel.localeCompare(y.rel)),
+    );
+    return items ?? [];
   }
 }

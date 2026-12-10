@@ -1,8 +1,21 @@
-import { describe, it, expect } from 'vitest';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { classify, makeIgnore, pool, walkLocal } from '../../src/sync';
+import { BaseStore } from '../../src/baseStore';
+import type { RemoteEntry, RemoteFs } from '../../src/remote';
+import { buildPlan, classify, makeIgnore, pool, walkLocal, walkRemote } from '../../src/sync';
+
+const dirs: string[] = [];
+const tempDir = async (prefix = 'wl-') => {
+  const d = await mkdtemp(join(tmpdir(), prefix));
+  dirs.push(d);
+  return d;
+};
+
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map(d => rm(d, { recursive: true, force: true })));
+});
 
 const base = { mtime: 1, size: 1, hash: 'B' };
 const same = { mtime: 1, size: 1 };
@@ -39,6 +52,19 @@ describe('makeIgnore', () => {
     expect(cfg('src/dist.ts')).toBe(false);
     expect(cfg('src/a.php')).toBe(false);
   });
+  it('pattern ขึ้นต้นด้วย / ผูกกับ root เท่านั้น (ไม่ไปตรงโฟลเดอร์ย่อย)', () => {
+    const cfg = makeIgnore(['/vendor', '/build/', '/*.tmp', '/a/b']);
+    expect(cfg('vendor')).toBe(true);
+    expect(cfg('vendor/x.php')).toBe(true);
+    expect(cfg('src/vendor')).toBe(false);
+    expect(cfg('src/vendor/x.php')).toBe(false);
+    expect(cfg('build/out.js')).toBe(true);
+    expect(cfg('sub/build/out.js')).toBe(false);
+    expect(cfg('root.tmp')).toBe(true);
+    expect(cfg('dir/root.tmp')).toBe(false);
+    expect(cfg('a/b/c.txt')).toBe(true);
+    expect(cfg('x/a/b/c.txt')).toBe(false);
+  });
 });
 
 describe('pool / walkLocal', () => {
@@ -55,11 +81,68 @@ describe('pool / walkLocal', () => {
     expect(max).toBe(2);
   });
   it('walkLocal ข้ามโฟลเดอร์ที่ ignore', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'wl-'));
+    const root = await tempDir();
     await mkdir(join(root, 'src'));
     await mkdir(join(root, 'node_modules'));
     await writeFile(join(root, 'src', 'a.ts'), 'a');
     await writeFile(join(root, 'node_modules', 'b.js'), 'b');
     expect(await walkLocal(root, makeIgnore(['node_modules']))).toEqual(['src/a.ts']);
+  });
+});
+
+describe('walkRemote / buildPlan', () => {
+  const mkRemote = (tree: Record<string, RemoteEntry[] | Error>): RemoteFs => ({
+    list: vi.fn(async (dir: string) => {
+      const v = tree[dir];
+      if (v instanceof Error) throw v;
+      return v ?? [];
+    }),
+  } as unknown as RemoteFs);
+
+  it('walkRemote เรียก onError แล้วข้ามโฟลเดอร์ย่อยที่อ่านไม่ได้โดยไม่หยุดทั้งงาน', async () => {
+    const err = new Error('Permission denied');
+    const remote = mkRemote({
+      '': [
+        { rel: 'secret', isDir: true, stat: same },
+        { rel: 'ok', isDir: true, stat: same },
+        { rel: 'top.txt', isDir: false, stat: same },
+      ],
+      secret: err,
+      ok: [{ rel: 'ok/a.txt', isDir: false, stat: moved }],
+    });
+    const errors: [string, unknown][] = [];
+    const out = await walkRemote(remote, makeIgnore([]), '', new Map(), (d, e) => errors.push([d, e]));
+    expect([...out.keys()].sort()).toEqual(['ok/a.txt', 'top.txt']);
+    expect(errors).toEqual([['secret', err]]);
+  });
+
+  it('walkRemote โยน error ถ้าไม่มี onError หรือถ้าโฟลเดอร์เริ่มต้นอ่านไม่ได้', async () => {
+    const err = new Error('Permission denied');
+    const subFail = mkRemote({ '': [{ rel: 'secret', isDir: true, stat: same }], secret: err });
+    await expect(walkRemote(subFail, makeIgnore([]))).rejects.toThrow('Permission denied');
+
+    const rootFail = mkRemote({ '': err });
+    const onError = vi.fn();
+    await expect(walkRemote(rootFail, makeIgnore([]), '', new Map(), onError)).rejects.toThrow('Permission denied');
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('buildPlan ส่งต่อ onError ให้ walkRemote', async () => {
+    const root = await tempDir('bp-');
+    const bases = new BaseStore(await tempDir('bs-'));
+    await writeFile(join(root, 'local.txt'), 'hi');
+    const err = new Error('Permission denied');
+    const remote = mkRemote({
+      '': [
+        { rel: 'unreadable', isDir: true, stat: same },
+        { rel: 'remote.txt', isDir: false, stat: same },
+      ],
+      unreadable: err,
+    });
+    const errors: [string, unknown][] = [];
+    const plan = await buildPlan({ remote, bases, user: 'A' }, root, makeIgnore([]), (d, e) => errors.push([d, e]));
+    expect(plan.upload).toEqual(['local.txt']);
+    expect(plan.download).toEqual(['remote.txt']);
+    expect(errors).toEqual([['unreadable', err]]);
   });
 });

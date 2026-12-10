@@ -5,7 +5,7 @@ import { posix } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { FileStat } from './conflict';
-import { RemoteEntry, RemoteFs, TMP_EXT, isRetryable, renameAside, safeName } from './remote';
+import { RemoteEntry, RemoteFs, TMP_EXT, closedError, isRetryable, renameAside, safeName } from './remote';
 
 export interface FtpOptions {
   host: string;
@@ -17,8 +17,8 @@ export interface FtpOptions {
   certVerifier?: (fingerprint: string) => boolean;
 }
 
-// reply ถาวรของเซิร์ฟเวอร์ที่ไม่ยอม rename ทับไฟล์ที่มีอยู่ (เช่น IIS) ไม่ใช่ error ของ connection
-const isOverwriteRefused = (e: any) => typeof e?.code === 'number' && e.code >= 500 && /already exists\.?$/i.test(String(e.message));
+// reply ถาวรของเซิร์ฟเวอร์ที่ไม่ยอม rename ทับไฟล์ที่มีอยู่ (เช่น IIS, Pure-FTPd) ไม่ใช่ error ของ connection
+const isOverwriteRefused = (e: any) => typeof e?.code === 'number' && e.code >= 500 && /\b(?:already|file) exists\.?$/i.test(String(e.message));
 const hostDenied = (host: string, fp: string | undefined) => new Error(`Host denied: ใบรับรอง FTPS ของ ${host} ไม่ตรงกับที่จำไว้ (${fp})`);
 const hex = () => randomBytes(4).toString('hex');
 // stat กับ list ต้องได้ mtime เท่ากันเป๊ะ (fast path เอาไปเทียบกัน) เซิร์ฟเวอร์บางตัวให้เศษวินาทีไม่เท่ากัน: ใช้แค่วินาที
@@ -32,6 +32,7 @@ export class FtpRemote implements RemoteFs {
   private tail: Promise<unknown> = Promise.resolve();
   // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) รันเลย ไม่งั้นรอคิวตัวเองจน deadlock
   private current = new AsyncLocalStorage<Client>();
+  private closed = false;
   onOffline?: (offline: boolean) => void;
 
   constructor(
@@ -46,6 +47,7 @@ export class FtpRemote implements RemoteFs {
   }
 
   private async connect(): Promise<Client> {
+    if (this.closed) throw closedError();
     if (this.client && !this.client.closed) return this.client;
     const c = (this.client = this.newClient());
     const { host, port, username, password, secure, certVerifier } = this.opts;
@@ -54,8 +56,12 @@ export class FtpRemote implements RemoteFs {
       // ใบรับรองของเซิร์ฟเวอร์ทั่วไปมัก self-signed หรือออกให้ชื่ออื่น จึงไม่ตรวจแบบ CA แต่จำ fingerprint แบบ host key ของ SSH แทน
       await c.useTLS({ host, rejectUnauthorized: false, checkServerIdentity: () => undefined })
         .catch(e => { throw isRetryable(e) ? e : Object.assign(e, { tlsFailed: true }); });
-      // ตรวจก่อน login: ถ้าเป็นเครื่องปลอม รหัสผ่านต้องไม่ถูกส่งไป
-      const fp = (c.ftp.socket as TLSSocket).getPeerCertificate().fingerprint256;
+      // ตรวจก่อน login: ถ้าเป็นเครื่องปลอมหรือไม่มีใบรับรอง รหัสผ่านต้องไม่ถูกส่งไป
+      const fp = (c.ftp.socket as TLSSocket).getPeerCertificate?.()?.fingerprint256;
+      if (!fp) {
+        c.close();
+        throw hostDenied(host, fp);
+      }
       if (certVerifier && !certVerifier(fp)) {
         c.close();
         throw hostDenied(host, fp);
@@ -68,6 +74,7 @@ export class FtpRemote implements RemoteFs {
     this.mlst = c.availableListCommands[0] === 'MLSD'; // useDefaultSettings เลือก MLSD เมื่อ FEAT มี MLST
     // ensureDir/cd เปลี่ยน cwd: root แบบ relative ต้องแปลงเป็น path เต็มครั้งเดียว ไม่งั้นจะลึกลงไปเรื่อยๆ
     if (!this.root.startsWith('/')) this.root = posix.join(await c.pwd(), this.root);
+    if (this.closed) { this.drop(); throw closedError(); }
     return c;
   }
 
@@ -82,12 +89,15 @@ export class FtpRemote implements RemoteFs {
       get: () => async (ftp: FTPContext) => {
         const res = await strategy(ftp);
         const s = ftp.dataSocket as TLSSocket | undefined;
-        s?.once('secureConnect', () => {
+        if (!s) return res;
+        const check = () => {
           // session ที่ resume ได้มาจาก handshake ที่ตรวจแล้วเท่านั้น (เครื่องปลอมไม่มี secret ของ session) และไม่มีใบรับรองให้ดู
           if (s.isSessionReused()) return;
-          const fp = s.getPeerCertificate().fingerprint256;
-          if (fp !== this.pinned) s.destroy(hostDenied(this.opts.host, fp));
-        });
+          const fp = s.getPeerCertificate?.()?.fingerprint256;
+          if (!this.pinned || !fp || fp !== this.pinned) s.destroy(hostDenied(this.opts.host, fp));
+        };
+        if ((s as any).getCipher?.() !== undefined) check();
+        else s.once('secureConnect', check);
         return res;
       },
       set: v => { strategy = v; }, // basic-ftp เปลี่ยนเป็น strategy (EPSV/PASV) ที่ใช้ได้หลังลองครั้งแรก
@@ -97,10 +107,12 @@ export class FtpRemote implements RemoteFs {
   private drop() {
     this.client?.close();
     this.client = undefined;
+    this.pinned = undefined;
   }
 
   /** basic-ftp รันได้ทีละงาน: ทุกงานต่อคิวเดียวกัน retry เฉพาะ error ของ connection แบบเดียวกับ Remote */
   private run<T>(fn: (c: Client) => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(closedError());
     const inside = this.current.getStore();
     // คำสั่งซ้อนในงานที่กำลังรันใช้ client เดียวกัน ต้องเรียกทีละคำสั่ง (await) ห้าม Promise.all
     if (inside) return fn(inside); // error ขึ้นไปให้งานข้างนอก retry ทั้งงาน
@@ -111,13 +123,16 @@ export class FtpRemote implements RemoteFs {
 
   private async attempt<T>(fn: (c: Client) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
+      if (this.closed) throw closedError();
       let c: Client | undefined;
       try {
         c = await this.connect();
+        if (this.closed) { this.drop(); throw closedError(); }
         const result = await this.current.run(c, () => fn(c!));
         this.onOffline?.(false);
         return result;
       } catch (e) {
+        if (this.closed) { this.drop(); throw closedError(); }
         const retryable = isRetryable(e);
         if (retryable || !c) this.drop(); // connection ใช้ไม่ได้ (หลุด หรือ connect/login ไม่สำเร็จ)
         if (!retryable) throw e;
@@ -131,12 +146,28 @@ export class FtpRemote implements RemoteFs {
   private async statOf(c: Client, path: string): Promise<FileStat | undefined> {
     try {
       if (this.mlst) {
-        const line = (await c.send(`MLST ${path}`)).message.split(/\r?\n/).find(l => l.startsWith(' ')) ?? '';
-        const facts = new Map(line.trim().split(' ')[0].split(';').map(f => [f.slice(0, f.indexOf('=')).toLowerCase(), f.slice(f.indexOf('=') + 1)]));
-        const type = facts.get('type')?.toLowerCase();
-        if (type === 'dir' || type === 'cdir' || type === 'pdir') return undefined;
-        // type อื่น (เช่น symlink): SIZE/MDTM ตาม link ไปหาไฟล์ เหมือน stat ของ SFTP
-        if (type === 'file') return { mtime: toSeconds(mlsxDate(facts.get('modify') ?? '')), size: Number(facts.get('size')) };
+        let res: { message: string } | undefined;
+        try {
+          res = await c.send(`MLST ${path}`);
+        } catch (e: any) {
+          // บางเซิร์ฟเวอร์ประกาศ MLST ใน FEAT แต่ไม่รองรับคำสั่ง MLST จริง → ปิดแล้ว fallback เป็น SIZE + MDTM
+          if (e?.code === 500 || e?.code === 502 || e?.code === 504) this.mlst = false;
+          else throw e;
+        }
+        if (res) {
+          const line = res.message.split(/\r?\n/).find(l => l.startsWith(' ')) ?? '';
+          const facts = new Map(line.trim().split(' ')[0].split(';').map(f => [f.slice(0, f.indexOf('=')).toLowerCase(), f.slice(f.indexOf('=') + 1)]));
+          const type = facts.get('type')?.toLowerCase();
+          if (type === 'dir' || type === 'cdir' || type === 'pdir') return undefined;
+          // type อื่น (เช่น symlink): SIZE/MDTM ตาม link ไปหาไฟล์ เหมือน stat ของ SFTP
+          if (type === 'file') {
+            const modify = facts.get('modify') ?? '';
+            const sizeRaw = facts.get('size') ?? '';
+            const mtime = /^\d{14}/.test(modify) ? mlsxDate(modify) : Number.NaN;
+            const size = sizeRaw !== '' ? Number(sizeRaw) : Number.NaN;
+            if (Number.isFinite(mtime) && Number.isFinite(size) && size >= 0) return { mtime: toSeconds(mtime), size };
+          }
+        }
       }
       const size = await c.size(path);
       return { mtime: toSeconds((await c.lastMod(path)).getTime()), size };
@@ -213,6 +244,7 @@ export class FtpRemote implements RemoteFs {
   }
 
   async end(): Promise<void> {
+    this.closed = true;
     this.drop();
   }
 }

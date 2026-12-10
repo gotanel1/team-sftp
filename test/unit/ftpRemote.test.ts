@@ -8,11 +8,12 @@ const reply = (code: number, text: string) => err(`${code} ${text}`, code); // �
 const tick = () => new Promise(res => setTimeout(res, 2));
 
 /** data socket ปลอมแบบ TLS: destroy(err) แล้ว basic-ftp จะยกเลิกงานด้วย err */
-function dataSocket(fingerprint256: string | undefined, reused = false) {
+function dataSocket(fingerprint256: string | undefined, reused = false, cipher?: unknown) {
   return Object.assign(new EventEmitter(), {
     destroyed: false, err: undefined as Error | undefined,
     isSessionReused: () => reused,
-    getPeerCertificate: () => (fingerprint256 ? { fingerprint256 } : {}),
+    getPeerCertificate: () => (fingerprint256 !== undefined ? { fingerprint256 } : {}),
+    getCipher: () => cipher,
     destroy(e: Error) { this.destroyed = true; this.err = e; },
   });
 }
@@ -22,16 +23,16 @@ function setup(methods: Record<string, (...a: any[]) => any> = {}, tweak?: (c: a
   const clients: any[] = [];
   const sleep = vi.fn(async () => {});
   const r = new FtpRemote({ ...opts, ...o } as any, root, sleep, () => {
-    const c: any = { closed: false, busy: false, availableListCommands: ['LIST -a', 'LIST'], dataCert: 'AA:BB', ftp: { socket: { getPeerCertificate: () => ({ fingerprint256: 'AA:BB' }) } } };
+    const c: any = { closed: false, busy: false, availableListCommands: ['LIST -a', 'LIST'], dataCert: 'AA:BB', dataCipher: undefined, ftp: { socket: { getPeerCertificate: () => ({ fingerprint256: 'AA:BB' }) } } };
     // เหมือน basic-ftp: ครั้งแรกลองหา strategy แล้วเปลี่ยน prepareTransfer เป็นตัวที่ใช้ได้
-    const strategy = async (ftp: any) => { ftp.dataSocket = dataSocket(c.dataCert, c.dataReused); };
+    const strategy = async (ftp: any) => { ftp.dataSocket = c.noDataSocket ? undefined : dataSocket(c.dataCert, c.dataReused, c.dataCipher); };
     c.prepareTransfer = async (ftp: any) => { c.prepareTransfer = strategy; return strategy(ftp); };
     /** ส่งข้อมูลผ่าน data connection: TLS handshake เสร็จก่อน แล้วค่อยมีข้อมูล */
     c.transfer = async (onData: () => void) => {
       await c.prepareTransfer(c.ftp);
       const sock = c.ftp.dataSocket;
-      sock.emit('secureConnect');
-      if (sock.destroyed) throw sock.err;
+      if (sock && !c.dataCipher) sock.emit('secureConnect');
+      if (sock?.destroyed) throw sock.err;
       onData();
     };
     const task = (f: (...a: any[]) => any) => vi.fn(async (...a: any[]) => {
@@ -91,6 +92,21 @@ describe('FtpRemote: คิว', () => {
     release();
     await Promise.all([put, st]);
     expect(statDone).toBe(true);
+  });
+
+  it('หลัง end() → งานใหม่และงานที่รอคิว reject ทันทีด้วย Connection closed (retry: false) ไม่ต่อใหม่', async () => {
+    let release!: () => void;
+    const { r, clients, sleep } = setup();
+    const put = r.putAtomic('a.txt', Buffer.from('x'), () => new Promise<void>(res => { release = res; }));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const queued = r.stat('queued');
+    await r.end();
+    await expect(r.stat('after')).rejects.toMatchObject({ message: 'Connection closed', retry: false });
+    release();
+    await put.catch(() => {});
+    await expect(queued).rejects.toMatchObject({ message: 'Connection closed', retry: false });
+    expect(clients).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 });
 
@@ -174,12 +190,42 @@ describe('FtpRemote.stat / list / get', () => {
     expect(await r.stat('a')).toEqual({ mtime: Date.UTC(2020, 8, 13, 12, 26, 40), size: 12 });
     expect(clients[0].send).toHaveBeenCalledWith('MLST /root/a');
     expect(clients[0].size).not.toHaveBeenCalled();
+    const zero = setup({ send: mlst('modify=20200913122640;size=0;type=file;') }, c => { c.availableListCommands = ['MLSD']; });
+    expect(await zero.r.stat('a')).toEqual({ mtime: Date.UTC(2020, 8, 13, 12, 26, 40), size: 0 });
+    expect(zero.clients[0].size).not.toHaveBeenCalled();
     const dir = setup({ send: mlst('modify=20200913122640;type=dir;') }, c => { c.availableListCommands = ['MLSD']; });
     expect(await dir.r.stat('a')).toBeUndefined();
     const link = setup({ send: mlst('modify=20200913122640;type=OS.unix=slink:/x;') }, c => { c.availableListCommands = ['MLSD']; });
     expect(await link.r.stat('a')).toEqual({ mtime: 5000, size: 3 }); // link: ใช้ SIZE/MDTM ซึ่งตาม link เหมือน SFTP
     const gone = setup({ send: async () => { throw reply(550, '/root/a: No such file or directory'); } }, c => { c.availableListCommands = ['MLSD']; });
     expect(await gone.r.stat('a')).toBeUndefined();
+  });
+
+  it.each([500, 502, 504])('MLST ตอบ %i → ปิด mlst แล้ว fallback เป็น SIZE + MDTM (ครั้งต่อไปไม่เรียก MLST ซ้ำ)', async code => {
+    const { r, clients } = setup(
+      { send: async () => { throw reply(code, 'MLST not implemented'); } },
+      c => { c.availableListCommands = ['MLSD']; },
+    );
+    expect(await r.stat('a')).toEqual({ mtime: 5000, size: 3 });
+    expect(await r.stat('b')).toEqual({ mtime: 5000, size: 3 });
+    expect(clients[0].send).toHaveBeenCalledTimes(1);
+    expect(clients[0].size).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['ขาด modify', 'size=12;type=file;'],
+    ['modify รูปแบบผิด', 'modify=bad;size=12;type=file;'],
+    ['ขาด size', 'modify=20200913122640;type=file;'],
+    ['size ว่าง', 'modify=20200913122640;size=;type=file;'],
+    ['size ไม่ใช่ตัวเลข', 'modify=20200913122640;size=abc;type=file;'],
+  ])('MLST fact ไม่ครบ/ผิด (%s) → fallback เป็น SIZE + MDTM แทนที่จะคืนปี 1899 หรือ NaN', async (_, facts) => {
+    const { r, clients } = setup(
+      { send: async () => ({ code: 250, message: `250-Start\n ${facts} /root/a\n250 End` }) },
+      c => { c.availableListCommands = ['MLSD']; },
+    );
+    expect(await r.stat('a')).toEqual({ mtime: 5000, size: 3 });
+    expect(clients[0].size).toHaveBeenCalledWith('/root/a');
+    expect(clients[0].lastMod).toHaveBeenCalledWith('/root/a');
   });
 
   it('ไม่มี MLST → SIZE + MDTM ปัดเป็นวินาที', async () => {
@@ -232,9 +278,12 @@ describe('FtpRemote.putAtomic', () => {
   const exists = () => reply(550, 'Cannot create a file when that file already exists.');
   const bakRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
 
-  it('เซิร์ฟเวอร์ไม่ยอม rename ทับ → ย้ายของเดิมออก, rename ของใหม่เข้าที่, แล้วค่อยลบของเดิม', async () => {
+  it.each([
+    ['already exists.', exists],
+    ['File exists', () => reply(550, 'Rename/move failure: File exists')],
+  ])('เซิร์ฟเวอร์ไม่ยอม rename ทับ (%s) → ย้ายของเดิมออก, rename ของใหม่เข้าที่, แล้วค่อยลบของเดิม', async (_, makeErr) => {
     let n = 0;
-    const { r, clients } = setup({ rename: async () => { if (n++ === 0) throw exists(); } });
+    const { r, clients } = setup({ rename: async () => { if (n++ === 0) throw makeErr(); } });
     await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
     const c = clients[0];
     const [, [dst, bak], [tmp, dst2]] = c.rename.mock.calls;
@@ -304,6 +353,21 @@ describe('FtpRemote: FTPS', () => {
     expect(c.login).toHaveBeenCalledWith('u', 'p');
   });
 
+  it.each([
+    ['undefined', {}],
+    ['empty string', { fingerprint256: '' }],
+  ])('control socket ไม่มี fingerprint256 (%s) → ปิด connection โยน Host denied ไม่เรียก certVerifier และไม่ login', async (_, cert) => {
+    const certVerifier = vi.fn(() => true);
+    const { r, clients, sleep } = setup({}, c => {
+      c.ftp.socket.getPeerCertificate = () => cert;
+    }, { secure: true, certVerifier });
+    await expect(r.stat('a')).rejects.toThrow(/Host denied/);
+    expect(clients[0].close).toHaveBeenCalled();
+    expect(certVerifier).not.toHaveBeenCalled();
+    expect(clients[0].login).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
   it('ใบรับรองเปลี่ยน → ปิด connection ไม่ส่งรหัสผ่าน ไม่ retry และ error ตรงกับข้อความ host key เดิม', async () => {
     const { r, clients, sleep } = setup({}, undefined, { secure: true, certVerifier: () => false });
     await expect(r.stat('a')).rejects.toThrow(/Host denied/);
@@ -323,7 +387,7 @@ describe('FtpRemote: FTPS', () => {
     expect((await r.get('a')).toString()).toBe('ok');
   });
 
-  it('data connection ใบรับรองไม่ตรง (MITM) → ยกเลิกก่อนรับ/ส่งข้อมูล, Host denied, ไม่ retry', async () => {
+  it('data connection ใบรับรองไม่ตรงหรือหาย (MITM) → ยกเลิกก่อนรับ/ส่งข้อมูล, Host denied, ไม่ retry', async () => {
     const { r, clients, sleep } = setup({}, c => {
       c.downloadTo = vi.fn((w: any) => c.transfer(() => { c.got = true; w.write(Buffer.from('evil')); }));
       c.uploadFrom = vi.fn(() => c.transfer(() => { c.sent = true; }));
@@ -333,6 +397,31 @@ describe('FtpRemote: FTPS', () => {
     await expect(r.writeFile('b', Buffer.from('secret'))).rejects.toThrow(/Host denied/);
     expect(clients.some(c => c.got || c.sent)).toBe(false);
     expect(sleep).not.toHaveBeenCalled();
+
+    const missing = setup({}, c => {
+      c.downloadTo = vi.fn((w: any) => c.transfer(() => { c.got = true; w.write(Buffer.from('evil')); }));
+      c.dataCert = undefined;
+      c.dataReused = false;
+    }, { secure: true, certVerifier: () => true });
+    await expect(missing.r.get('a')).rejects.toThrow(/Host denied/);
+    expect(missing.clients[0].got).toBeUndefined();
+  });
+
+  it('data connection ที่ handshake เสร็จแล้ว (getCipher() มีค่า) → ตรวจทันทีโดยไม่ต้องรอ secureConnect', async () => {
+    const ok = setup({}, c => {
+      c.dataCipher = { name: 'TLS_AES_256_GCM_SHA384' };
+      c.dataCert = 'AA:BB';
+      c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok'))));
+    }, { secure: true, certVerifier: () => true });
+    expect((await ok.r.get('a')).toString()).toBe('ok');
+
+    const bad = setup({}, c => {
+      c.dataCipher = { name: 'TLS_AES_256_GCM_SHA384' };
+      c.dataCert = 'EV:IL';
+      c.downloadTo = vi.fn((w: any) => c.transfer(() => { c.got = true; w.write(Buffer.from('evil')); }));
+    }, { secure: true, certVerifier: () => true });
+    await expect(bad.r.get('a')).rejects.toThrow(/Host denied/);
+    expect(bad.clients[0].got).toBeUndefined();
   });
 
   it('AUTH TLS ล้มเพราะเน็ต (retry ได้) → ไม่ติด tlsFailed', async () => {

@@ -2,7 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import { Remote } from '../../src/remote';
 
 const opts = { host: 'h', port: 22, username: 'u' };
-const err = (message: string, code?: string) => Object.assign(new Error(message), { code });
+const err = (message: string, code?: string | number) => Object.assign(new Error(message), { code });
+const tick = () => new Promise(res => setTimeout(res, 2));
 
 /** สร้าง Remote ที่ใช้ client ปลอม; methods คือ method ของ client ที่ test ต้องการ */
 function setup(methods: Record<string, (...a: any[]) => any> = {}, tweak?: (c: any, i: number) => void) {
@@ -75,6 +76,98 @@ describe('Remote.run', () => {
     expect(clients).toHaveLength(1);
     expect(clients[0].connect).toHaveBeenCalledTimes(1);
   });
+
+  it('เรียกพร้อมกันหลายครั้ง → รันทีละงานไม่ทับซ้อนบน SftpClient เดียวกัน', async () => {
+    let active = 0, maxActive = 0;
+    const { r, clients } = setup({
+      stat: async () => {
+        maxActive = Math.max(maxActive, ++active);
+        await tick();
+        active--;
+        return { isFile: true, modifyTime: 0, size: 0 };
+      },
+    });
+    await Promise.all([r.stat('a'), r.stat('b'), r.stat('c'), r.stat('d')]);
+    expect(maxActive).toBe(1);
+    expect(clients).toHaveLength(1);
+  });
+
+  it('stat ใน beforeRename (ระหว่าง putAtomic) ใช้ client เดิม ไม่ deadlock และงานนอก task ยังรอคิว', async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const { r, clients } = setup({
+      exists: async () => 'd',
+      put: async () => '',
+      stat: async (p: string) => ({ isFile: true, modifyTime: p.endsWith('a.txt') ? 10 : 20, size: 1 }),
+      posixRename: async () => { order.push('rename'); return ''; },
+      delete: async () => '',
+    });
+    const put = r.putAtomic('a.txt', Buffer.from('x'), async () => {
+      expect(await r.stat('a.txt')).toEqual({ mtime: 10, size: 1 });
+      order.push('beforeRename');
+      await new Promise<void>(res => { release = res; });
+    });
+    await vi.waitFor(() => expect(release).toBeDefined());
+    let outsideDone = false;
+    const outside = r.stat('b.txt').then(s => { outsideDone = true; order.push('outside'); return s; });
+    await tick(); await tick();
+    expect(outsideDone).toBe(false);
+    release();
+    const [putRes, outRes] = await Promise.all([put, outside]);
+    expect(putRes).toEqual({ mtime: 10, size: 1 });
+    expect(outRes).toEqual({ mtime: 20, size: 1 });
+    expect(order).toEqual(['beforeRename', 'rename', 'outside']);
+    expect(clients).toHaveLength(1);
+  });
+
+  it('stat ใน beforeRename ล้มเพราะสายหลุด → retry แค่ชั้นนอก ไม่ retry ซ้อน (4×4)', async () => {
+    const { r, clients, sleep } = setup({
+      exists: async () => 'd',
+      put: async () => '',
+      stat: async () => { throw err('boom', 'ECONNRESET'); },
+      posixRename: async () => '',
+      delete: async () => '',
+    });
+    await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => { await r.stat('a.txt'); })).rejects.toThrow('boom');
+    expect(clients).toHaveLength(4);
+    expect(sleep).toHaveBeenCalledTimes(3);
+  });
+
+  it('หลัง end() → งานใหม่และงานที่รอคิว reject ทันทีด้วย Connection closed (retry: false) ไม่ต่อใหม่', async () => {
+    let release!: () => void;
+    const { r, clients, sleep } = setup({
+      stat: async (p: string) => {
+        if (p.endsWith('first')) await new Promise<void>(res => { release = res; });
+        return { isFile: true, modifyTime: 0, size: 0 };
+      },
+    });
+    const first = r.stat('first');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const queued = r.stat('queued');
+    const ending = r.end();
+    await expect(r.stat('after')).rejects.toMatchObject({ message: 'Connection closed', retry: false });
+    release();
+    await first.catch(() => {});
+    await expect(queued).rejects.toMatchObject({ message: 'Connection closed', retry: false });
+    await ending;
+    expect(clients).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('end() ระหว่างงานล้มเพราะสายหลุด → ไม่ sleep และไม่ retry ต่อใหม่', async () => {
+    let fail!: (e: Error) => void;
+    const { r, clients, sleep } = setup({
+      stat: () => new Promise((_, rej) => { fail = rej; }),
+    });
+    const p = r.stat('a');
+    await vi.waitFor(() => expect(fail).toBeDefined());
+    const ending = r.end();
+    fail(err('boom', 'ECONNRESET'));
+    await expect(p).rejects.toMatchObject({ message: 'Connection closed', retry: false });
+    await ending;
+    expect(clients).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
 });
 
 describe('Remote.stat', () => {
@@ -102,14 +195,71 @@ describe('Remote.putAtomic', () => {
   const bakRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
   const deleted = (c: any) => c.delete.mock.calls.map((x: any[]) => x[0]);
 
-  it('เซิร์ฟเวอร์ไม่มี posix-rename → ย้ายของเดิมออก, rename ของใหม่เข้าที่, แล้วค่อยลบของเดิม', async () => {
-    const { r, clients } = setup({ ...base, posixRename: noPosix });
+  it('เซิร์ฟเวอร์ไม่มี posix-rename + ไฟล์ใหม่ (dst ยังไม่มี) → ลอง rename(tmp, dst) ก่อนและสำเร็จเลย ไม่เข้า renameAside', async () => {
+    let renamed = false;
+    const { r, clients } = setup({
+      ...base,
+      stat: async () => {
+        if (!renamed) throw err('_xstat: No such file: /root/a.txt', 'ENOENT');
+        return { isFile: true, modifyTime: 1000, size: 1 };
+      },
+      posixRename: noPosix,
+      rename: async () => { renamed = true; return ''; },
+    });
+    expect(await r.putAtomic('a.txt', Buffer.from('x'), async () => {})).toEqual({ mtime: 1000, size: 1 });
+    expect(clients[0].rename.mock.calls).toHaveLength(1);
+    const [[tmp, dst]] = clients[0].rename.mock.calls;
+    expect(tmp).toMatch(tmpRe);
+    expect(dst).toBe('/root/a.txt');
+    expect(deleted(clients[0])).toEqual([]);
+  });
+
+  it('เซิร์ฟเวอร์ไม่มี posix-rename + ไฟล์เดิมมีอยู่และ rename ทับไม่ได้ → ย้ายของเดิมออก, rename ของใหม่เข้าที่, แล้วค่อยลบของเดิม', async () => {
+    let n = 0;
+    const { r, clients } = setup({ ...base, posixRename: noPosix, rename: async () => { if (n++ === 0) throw err('rename: Failure', 4); return ''; } });
     await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
-    const [[dst, bak], [tmp, dst2]] = clients[0].rename.mock.calls;
-    expect([dst, dst2]).toEqual(['/root/a.txt', '/root/a.txt']);
+    const [[tmp0, dst0], [dst, bak], [tmp, dst2]] = clients[0].rename.mock.calls;
+    expect(tmp0).toMatch(tmpRe);
+    expect([dst0, dst, dst2]).toEqual(['/root/a.txt', '/root/a.txt', '/root/a.txt']);
     expect(bak).toMatch(bakRe);
     expect(tmp).toMatch(tmpRe);
     expect(deleted(clients[0])).toEqual([bak]);
+  });
+
+  it('เซิร์ฟเวอร์ไม่มี posix-rename + dst ไม่มีแต่ rename ล้ม → ไม่เข้า renameAside ลบ tmp แล้วโยน error เดิม', async () => {
+    const { r, clients } = setup({
+      ...base,
+      stat: async () => { throw err('_xstat: No such file: /root/a.txt', 'ENOENT'); },
+      posixRename: noPosix,
+      rename: async () => { throw err('rename: Failure', 4); },
+    });
+    await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('rename: Failure');
+    expect(clients[0].rename.mock.calls).toHaveLength(1);
+    expect(deleted(clients[0])).toHaveLength(1);
+    expect(deleted(clients[0])[0]).toMatch(tmpRe);
+  });
+
+  it('เซิร์ฟเวอร์ไม่มี posix-rename + rename ล้มเพราะสายหลุด → ไม่เข้า renameAside แต่ retry ทั้งงาน', async () => {
+    let n = 0;
+    const { r, clients } = setup({
+      ...base,
+      posixRename: noPosix,
+      rename: async () => { if (n++ === 0) throw err('read ECONNRESET', 'ECONNRESET'); return ''; },
+    });
+    await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
+    expect(clients).toHaveLength(2);
+    expect(clients[0].rename.mock.calls).toHaveLength(1);
+  });
+
+  it('เซิร์ฟเวอร์ไม่มี posix-rename + rename ล้มเพราะ Permission denied → ไม่เข้า renameAside ลบ tmp แล้วโยน error', async () => {
+    const { r, clients } = setup({
+      ...base,
+      posixRename: noPosix,
+      rename: async () => { throw err('rename: Permission denied', 3); },
+    });
+    await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Permission denied');
+    expect(clients[0].rename.mock.calls).toHaveLength(1);
+    expect(deleted(clients[0])[0]).toMatch(tmpRe);
   });
 
   it('ย้ายของเดิมออกแล้ว rename ของใหม่ไม่ได้ → ย้ายของเดิมกลับ ไม่ลบไฟล์จริง', async () => {
@@ -122,9 +272,17 @@ describe('Remote.putAtomic', () => {
   });
 
   it('ย้ายกลับก็ไม่ได้ → error บอกชื่อไฟล์เดิม ไม่ลบไฟล์เดิม และไม่ retry', async () => {
-    const { r, clients, sleep } = setup({ ...base, posixRename: noPosix, rename: async (from: string) => { if (from !== '/root/a.txt') throw err('rename: Unexpected close event'); } });
+    let n = 0;
+    const { r, clients, sleep } = setup({
+      ...base,
+      posixRename: noPosix,
+      rename: async (from: string) => {
+        if (n++ === 0) throw err('rename: Failure', 4);
+        if (from !== '/root/a.txt') throw err('rename: Unexpected close event');
+      },
+    });
     const e = await r.putAtomic('a.txt', Buffer.from('x'), async () => {}).catch(x => x);
-    const bak = clients[0].rename.mock.calls[0][1];
+    const bak = clients[0].rename.mock.calls[1][1];
     expect(e.message).toContain(bak);
     expect(deleted(clients[0])).not.toContain(bak);
     expect(deleted(clients[0])).not.toContain('/root/a.txt');
@@ -133,11 +291,67 @@ describe('Remote.putAtomic', () => {
   });
 
   it('ย้ายของเดิมออกแล้วสายหลุด → error บอกชื่อ bak และไม่ retry', async () => {
-    const { r, clients, sleep } = setup({ ...base, posixRename: noPosix, rename: async (from: string) => { if (from === '/root/a.txt') throw err('rename: Unexpected close event'); } });
+    let n = 0;
+    const { r, clients, sleep } = setup({
+      ...base,
+      posixRename: noPosix,
+      rename: async (from: string) => {
+        if (n++ === 0) throw err('rename: Failure', 4);
+        if (from === '/root/a.txt') throw err('rename: Unexpected close event');
+      },
+    });
     const e = await r.putAtomic('a.txt', Buffer.from('x'), async () => {}).catch(x => x);
-    expect(e.message).toContain(clients[0].rename.mock.calls[0][1]);
+    expect(e.message).toContain(clients[0].rename.mock.calls[1][1]);
     expect(sleep).not.toHaveBeenCalled();
     expect(clients).toHaveLength(1);
+  });
+
+  it('รักษาสิทธิ์ไฟล์เดิมบน Linux (0755, 0600) ด้วย chmod(tmp, mode & 0o7777) ก่อน rename', async () => {
+    const order: string[] = [];
+    const { r: r755, clients: c755 } = setup({
+      ...base,
+      stat: async () => ({ isFile: true, mode: 0o100755, modifyTime: 0, size: 1 }),
+      chmod: async (p: string, m: number) => { order.push(`chmod:${m.toString(8)}`); return p; },
+      posixRename: async () => { order.push('rename'); return ''; },
+    });
+    await r755.putAtomic('run.sh', Buffer.from('#!/bin/sh'), async () => {});
+    expect(c755[0].chmod).toHaveBeenCalledTimes(1);
+    expect(c755[0].chmod.mock.calls[0][0]).toMatch(/^\/root\/run\.sh\.[0-9a-f]{8}\.sftp-tmp$/);
+    expect(c755[0].chmod.mock.calls[0][1]).toBe(0o755);
+    expect(order).toEqual(['chmod:755', 'rename']);
+
+    const { r: r600, clients: c600 } = setup({
+      ...base,
+      stat: async () => ({ isFile: true, mode: 0o100600, modifyTime: 0, size: 1 }),
+      chmod: async () => '',
+      posixRename: async () => '',
+    });
+    await r600.putAtomic('secret.env', Buffer.from('K=V'), async () => {});
+    expect(c600[0].chmod.mock.calls[0][1]).toBe(0o600);
+  });
+
+  it('ไฟล์ใหม่ไม่เรียก chmod และถ้า chmod ล้มก็ไม่ทำให้ putAtomic พัง', async () => {
+    let renamed = false;
+    const { r: rNew, clients: cNew } = setup({
+      ...base,
+      stat: async () => {
+        if (!renamed) throw err('No such file', 'ENOENT');
+        return { isFile: true, mode: 0o100644, modifyTime: 0, size: 1 };
+      },
+      chmod: async () => '',
+      posixRename: async () => { renamed = true; return ''; },
+    });
+    await rNew.putAtomic('new.txt', Buffer.from('x'), async () => {});
+    expect(cNew[0].chmod).not.toHaveBeenCalled();
+
+    const { r: rErr, clients: cErr } = setup({
+      ...base,
+      stat: async () => ({ isFile: true, mode: 0o100755, modifyTime: 0, size: 1 }),
+      chmod: async () => { throw err('chmod: Operation unsupported'); },
+      posixRename: async () => '',
+    });
+    await expect(rErr.putAtomic('a.txt', Buffer.from('x'), async () => {})).resolves.toEqual({ mtime: 0, size: 1 });
+    expect(cErr[0].chmod).toHaveBeenCalledTimes(1);
   });
 
   it('งานอื่นสร้างโฟลเดอร์เดียวกันพร้อมกัน (mkdir ชน) → ลองอีกรอบแล้วอัปโหลดต่อได้', async () => {

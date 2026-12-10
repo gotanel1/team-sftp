@@ -1,4 +1,5 @@
 import SftpClient from 'ssh2-sftp-client';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { posix } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { FileStat } from './conflict';
@@ -37,6 +38,7 @@ const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCON
 const RETRY_TEXT = /(^|: )((No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b|Client is closed|Server sent FIN packet|Server closed connection unexpectedly|Socket closed due to transmission error|Timeout (\((control|data) socket\)|when trying to open data connection))/i;
 /** retry เฉพาะ error ของ connection (ต่อใหม่แล้วอาจหาย) รวม FTP 421 (เซิร์ฟเวอร์ปิด connection) ส่วน 530/550 ฯลฯ ไม่ retry */
 export const isRetryable = (e: any) => e?.retry !== false && (RETRY_CODES.has(e?.code) || e?.code === 421 || RETRY_TEXT.test(String(e?.message ?? e)));
+export const closedError = () => Object.assign(new Error('Connection closed'), { retry: false });
 
 /**
  * rename ทับไม่ได้: ย้ายของเดิมไปเป็น .bak ก่อน ลบได้เมื่อของใหม่เข้าที่แล้วเท่านั้น ถ้าไม่สำเร็จย้ายของเดิมกลับ
@@ -64,6 +66,10 @@ export const safeName = (n: string) => n !== '' && n !== '.' && n !== '..' && !/
 
 export class Remote implements RemoteFs {
   private conn?: Promise<SftpClient>;
+  private tail: Promise<unknown> = Promise.resolve();
+  // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) ใช้ connection เดิมเลย ไม่รอคิวตัวเองจน deadlock และไม่ retry ซ้อน
+  private current = new AsyncLocalStorage<SftpClient>();
+  private closed = false;
   onOffline?: (offline: boolean) => void;
 
   constructor(
@@ -77,8 +83,9 @@ export class Remote implements RemoteFs {
     return posix.join(this.root, rel);
   }
 
-  /** ทุกคนที่เรียกพร้อมกันรอ connection เดียวกัน */
+  /** ใช้ connection เดียวกันสำหรับงานที่ต่อคิว */
   private connect(): Promise<SftpClient> {
+    if (this.closed) return Promise.reject(closedError());
     if (!this.conn) {
       const c = this.newClient();
       const p = c.connect({ ...this.opts, readyTimeout: 10_000 }).then(() => c);
@@ -88,16 +95,37 @@ export class Remote implements RemoteFs {
     return this.conn;
   }
 
-  private async run<T>(fn: (c: SftpClient) => Promise<T>): Promise<T> {
+  /** ssh2-sftp-client ใช้ flag/temp listener ร่วมกันบน client เดียว: ต่อคิวทีละงาน และให้คำสั่งซ้อนในงานเดิมใช้ client เดิมผ่าน AsyncLocalStorage */
+  private run<T>(fn: (c: SftpClient) => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(closedError());
+    const inside = this.current.getStore();
+    if (inside) return fn(inside); // error ขึ้นไปให้งานข้างนอก retry ทั้งงาน
+    const task = this.tail.then(() => this.attempt(fn));
+    this.tail = task.catch(() => {});
+    return task;
+  }
+
+  private async attempt<T>(fn: (c: SftpClient) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
+      if (this.closed) throw closedError();
       const conn = this.connect();
       let c: SftpClient | undefined;
       try {
         c = await conn;
-        const result = await fn(c);
+        if (this.closed) {
+          if (this.conn === conn) this.conn = undefined;
+          await c.end().catch(() => {});
+          throw closedError();
+        }
+        const result = await this.current.run(c, () => fn(c!));
         this.onOffline?.(false);
         return result;
       } catch (e) {
+        if (this.closed) {
+          if (this.conn === conn) this.conn = undefined;
+          await c?.end().catch(() => {});
+          throw closedError();
+        }
         const retryable = isRetryable(e);
         // connection ใช้ไม่ได้ (หลุด หรือ connect ไม่สำเร็จ): ทิ้งเฉพาะตัวที่ call นี้ใช้
         if (retryable || !c) {
@@ -114,7 +142,7 @@ export class Remote implements RemoteFs {
   stat(rel: string): Promise<FileStat | undefined> {
     return this.run(async c => {
       const s = await c.stat(this.abs(rel)).catch((e: any) => {
-        if (e?.code === 'ENOENT') return undefined;
+        if (e?.code === 'ENOENT' || e?.code === 2) return undefined;
         throw e;
       });
       // stat ตาม symlink: link ไปหาไฟล์นับเป็นไฟล์ โฟลเดอร์ไม่นับ
@@ -129,18 +157,35 @@ export class Remote implements RemoteFs {
   /** อัปโหลดเป็น .sftp-tmp ก่อน เรียก beforeRename (โยน error เพื่อยกเลิก) แล้วค่อย rename ทับ */
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat> {
     const dst = this.abs(rel);
-    const tmp = `${dst}.${randomBytes(4).toString('hex')}${TMP_EXT}`;
     return this.run(async c => {
+      const tmp = `${dst}.${randomBytes(4).toString('hex')}${TMP_EXT}`;
       await this.ensureDir(c, posix.dirname(dst));
       try {
         await c.put(data, tmp);
         await beforeRename();
+        // รักษาสิทธิ์ไฟล์เดิมบน Linux (เช่น 0755, 0600) ถ้าไฟล์ปลายทางมีอยู่แล้ว
+        const prev = await c.stat(dst).catch((e: any) => {
+          if (e?.code === 'ENOENT' || e?.code === 2) return undefined;
+          throw e;
+        });
+        const existed = Boolean(prev && prev.isFile !== false);
+        const mode = existed && typeof prev?.mode === 'number' ? prev.mode & 0o7777 : 0;
+        if (mode && typeof c.chmod === 'function') {
+          await c.chmod(tmp, mode).catch(() => {});
+        }
         try {
           await c.posixRename(tmp, dst);
         } catch (e: any) {
-          // เฉพาะเซิร์ฟเวอร์ที่ไม่มี posix-rename (rename ธรรมดาทับไม่ได้) error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามแตะไฟล์จริง
+          // เฉพาะเซิร์ฟเวอร์ที่ไม่มี posix-rename error อื่น (หลุด, ไม่มีสิทธิ์) ห้ามแตะไฟล์จริง
           if (!/does not support/i.test(String(e?.message))) throw e;
-          await renameAside({ rename: (a, b) => c.rename(a, b), remove: f => c.delete(f, true) }, rel, tmp, dst);
+          try {
+            // ลอง rename ธรรมดาก่อน (สำเร็จสำหรับไฟล์ใหม่ หรือเซิร์ฟเวอร์ที่ยอม rename ทับ)
+            await c.rename(tmp, dst);
+          } catch (re: any) {
+            const denied = re?.code === 3 || re?.code === 'EACCES' || /permission denied/i.test(String(re?.message));
+            if (isRetryable(re) || denied || !existed) throw re;
+            await renameAside({ rename: (a, b) => c.rename(a, b), remove: f => c.delete(f, true) }, rel, tmp, dst);
+          }
         }
       } catch (e) {
         await c.delete(tmp, true).catch(() => {});
@@ -171,6 +216,7 @@ export class Remote implements RemoteFs {
   }
 
   async end(): Promise<void> {
+    this.closed = true;
     const conn = this.conn;
     this.conn = undefined;
     const c = await conn?.catch(() => undefined);

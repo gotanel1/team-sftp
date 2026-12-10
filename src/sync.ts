@@ -1,9 +1,9 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
-import { minimatch } from 'minimatch';
+import { Minimatch } from 'minimatch';
 import { Base, FileStat, Meta, isRemoteChanged, sha1 } from './conflict';
 import { META_DIR } from './meta';
-import { TMP_EXT, type RemoteFs } from './remote';
+import { TMP_EXT, type RemoteEntry, type RemoteFs } from './remote';
 import type { Ctx } from './transfer';
 
 export type Action = 'upload' | 'download' | 'conflict' | 'deleted' | 'skip';
@@ -23,8 +23,14 @@ export function classify({ local, remote, base, meta }: Entry): Action {
 }
 
 export function makeIgnore(patterns: string[]): (rel: string) => boolean {
-  const all = [META_DIR, `*${TMP_EXT}`, ...patterns].map(p => p.replace(/\/+$/, ''));
-  const match = (path: string) => all.some(p => minimatch(path, p, { dot: true, matchBase: !p.includes('/') }));
+  const matchers = [META_DIR, `*${TMP_EXT}`, ...patterns]
+    .map(p => p.replace(/\/+$/, ''))
+    .flatMap(p => {
+      const anchored = p.startsWith('/');
+      const clean = anchored ? p.replace(/^\/+/, '') : p;
+      return clean ? [new Minimatch(clean, { dot: true, matchBase: !anchored && !clean.includes('/') })] : [];
+    });
+  const match = (path: string) => matchers.some(m => m.match(path));
   // ignore โฟลเดอร์ = ignore ทุกอย่างข้างใน: เช็กทุก prefix ของ path ไม่ใช่แค่ตัวไฟล์
   return rel => rel.split('/').some((_, i, s) => match(s.slice(0, i + 1).join('/')));
 }
@@ -48,19 +54,41 @@ export async function walkLocal(root: string, ignored: (rel: string) => boolean,
   return out;
 }
 
-export async function walkRemote(remote: RemoteFs, ignored: (rel: string) => boolean, dir = '', out = new Map<string, FileStat>()) {
-  for (const e of await remote.list(dir)) {
-    if (ignored(e.rel)) continue;
-    if (e.isDir) await walkRemote(remote, ignored, e.rel, out);
-    else out.set(e.rel, e.stat);
-  }
+export async function walkRemote(
+  remote: RemoteFs,
+  ignored: (rel: string) => boolean,
+  dir = '',
+  out = new Map<string, FileStat>(),
+  onError?: (dir: string, err: unknown) => void,
+): Promise<Map<string, FileStat>> {
+  const walk = async (d: string, isRoot: boolean): Promise<void> => {
+    let entries: RemoteEntry[];
+    try {
+      entries = await remote.list(d);
+    } catch (err) {
+      if (isRoot || !onError) throw err;
+      onError(d, err);
+      return;
+    }
+    for (const e of entries) {
+      if (ignored(e.rel)) continue;
+      if (e.isDir) await walk(e.rel, false);
+      else out.set(e.rel, e.stat);
+    }
+  };
+  await walk(dir, true);
   return out;
 }
 
 // shortcut: เทียบแค่ stat ไม่อ่าน meta ทีละไฟล์ (ช้า) ไฟล์ที่จะอัปโหลดยังผ่าน tryUpload ซึ่งเช็ก meta อยู่ดี
-export async function buildPlan(ctx: Ctx, root: string, ignored: (rel: string) => boolean): Promise<Plan> {
+export async function buildPlan(
+  ctx: Ctx,
+  root: string,
+  ignored: (rel: string) => boolean,
+  onError?: (dir: string, err: unknown) => void,
+): Promise<Plan> {
   const locals = new Set(await walkLocal(root, ignored));
-  const remotes = await walkRemote(ctx.remote, ignored);
+  const remotes = await walkRemote(ctx.remote, ignored, '', new Map(), onError);
   const plan: Plan = { upload: [], download: [], conflict: [], deleted: [], skip: [] };
   for (const rel of new Set([...locals, ...remotes.keys()])) {
     const local = locals.has(rel) ? { hash: sha1(await readFile(join(root, rel))) } : undefined;
