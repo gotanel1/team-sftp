@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- **Search is faster to use.** The search box opens at once and fills in while the server is read, shallow folders first, so you can search before it finishes. The title shows which folder is being read. The finished list is saved for the workspace, so the next search is instant, even after restarting VS Code. Pick **โหลดรายการไฟล์ใหม่** to read it again.
+
 ## 0.2.0
 
 - **FTP and FTPS** (`"protocol": "ftp"`). FTPS (explicit TLS) is the default. The server certificate is remembered on first connection, like an SSH host key, and checked on every connection, data connections included. `"secure": false` allows plain FTP, with a warning. Configs from the old SFTP extension work unchanged.

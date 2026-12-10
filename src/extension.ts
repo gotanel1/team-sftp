@@ -112,8 +112,6 @@ export function activate(context: vscode.ExtensionContext) {
 
   void vscode.commands.executeCommand('setContext', 'teamSftp.active', true); // ให้เมนูคลิกขวาโผล่เฉพาะโปรเจกต์ที่มี sftp.json
   const tree = new RemoteTree(getApp);
-  let searchCache: { app: App; files: string[] } | undefined; // รายการไฟล์ของ Search: app ใหม่ (เปลี่ยน config) = อ่านใหม่
-  const refreshTree = () => { searchCache = undefined; tree.refresh(); };
   const watcher = new Watcher(() => app, relOf, uriOf);
 
   context.subscriptions.push(
@@ -142,7 +140,7 @@ export function activate(context: vscode.ExtensionContext) {
           else rels.push(...(await walkLocal(root, a.ignored, t.rel))); // walkLocal ข้ามไฟล์ใน ignore ให้แล้ว
         }
         await uploadMany(a, [...new Set(rels)], uriOf);
-        refreshTree();
+        tree.refresh();
       });
       const cur = activeRel();
       if (!cur) return;
@@ -163,7 +161,7 @@ export function activate(context: vscode.ExtensionContext) {
           else if (a.ignored(t.rel)) throw new Error(ignoredMessage(t.rel));
           else await serial(t.rel, () => downloadFlow(a, t.rel, uriOf(t.rel)));
         }
-        refreshTree();
+        tree.refresh();
       });
       const cur = activeRel();
       if (cur) await run(async a => {
@@ -191,24 +189,58 @@ export function activate(context: vscode.ExtensionContext) {
 
     vscode.commands.registerCommand('teamSftp.syncFolder', () => run(a => syncFolder(a, uriOf))),
     vscode.commands.registerCommand('teamSftp.downloadFolder', () => run(a => downloadFolder(a, uriOf))),
-    vscode.commands.registerCommand('teamSftp.refresh', () => refreshTree()),
+    vscode.commands.registerCommand('teamSftp.refresh', () => tree.refresh()),
     vscode.commands.registerCommand('teamSftp.search', () =>
       run(async a => {
+        // รายการเก่าเก็บใน workspaceState: เปิด VS Code ใหม่ก็ค้นได้ทันที ไม่ต้องอ่านทั้งเซิร์ฟเวอร์ใหม่
+        const key = `teamSftp.search:${a.cfg.host}:${a.cfg.port}:${a.cfg.remotePath}`;
+        const saved = context.workspaceState.get<{ files: string[]; at: number }>(key);
+        if (saved) saved.files = saved.files.filter(rel => !a.ignored(rel)); // ignore อาจเพิ่มหลังเก็บรายการ
         const reload = { label: '$(refresh) โหลดรายการไฟล์ใหม่', description: '', alwaysShow: true };
-        for (;;) {
-          if (searchCache?.app !== a) {
-            const files = await vscode.window.withProgress(
-              { location: vscode.ProgressLocation.Notification, title: 'Team SFTP: กำลังอ่านรายการไฟล์บนเซิร์ฟเวอร์…' },
-              () => walkRemote(a.ctx.remote, a.ignored),
-            );
-            searchCache = { app: a, files: [...files.keys()].sort() };
-          }
-          const items = searchCache.files.map(rel => ({ label: path.posix.basename(rel), description: rel }));
-          const pick = await vscode.window.showQuickPick([reload, ...items], { placeHolder: `ค้นหาชื่อไฟล์บนเซิร์ฟเวอร์ (${items.length} ไฟล์)`, matchOnDescription: true });
-          if (pick === reload) { searchCache = undefined; continue; }
-          if (pick) await vscode.commands.executeCommand('teamSftp.openRemote', pick.description);
+        const item = (rel: string) => ({ label: path.posix.basename(rel), description: rel });
+        const qp = vscode.window.createQuickPick<vscode.QuickPickItem>();
+        qp.matchOnDescription = true;
+        qp.placeholder = 'ค้นหาชื่อไฟล์บนเซิร์ฟเวอร์';
+        let closed = false;
+        qp.onDidHide(() => { closed = true; qp.dispose(); });
+        qp.onDidAccept(() => {
+          const pick = qp.selectedItems[0];
+          if (pick === reload) { void context.workspaceState.update(key, undefined); qp.hide(); void vscode.commands.executeCommand('teamSftp.search'); return; }
+          if (pick?.description) { qp.hide(); void vscode.commands.executeCommand('teamSftp.openRemote', pick.description); }
+        });
+        if (saved) {
+          qp.items = [reload, ...saved.files.map(item)];
+          qp.title = `${saved.files.length} ไฟล์ · อ่านเมื่อ ${new Date(saved.at).toLocaleString()} (ไฟล์ใหม่ไม่ขึ้น? เลือก โหลดรายการไฟล์ใหม่)`;
+          qp.show();
           return;
         }
+        // ยังไม่มีรายการ: เปิดช่องค้นหาทันทีแล้วทยอยใส่ไฟล์ทีละโฟลเดอร์ (โฟลเดอร์ตื้นก่อน) ค้นได้ระหว่างรอ
+        qp.busy = true;
+        qp.show();
+        const files: string[] = [];
+        const queue = [''];
+        let shownAt = 0;
+        try {
+          while (queue.length && !closed) {
+            const dir = queue.shift()!;
+            qp.title = `กำลังอ่าน /${dir} · พบ ${files.length} ไฟล์ · เหลือ ${queue.length} โฟลเดอร์ (ช้าที่ไหน ใส่ใน ignore ได้)`;
+            for (const e of await a.ctx.remote.list(dir)) {
+              if (a.ignored(e.rel)) continue;
+              if (e.isDir) queue.push(e.rel);
+              else files.push(e.rel);
+            }
+            if (Date.now() - shownAt > 500 || !queue.length) { shownAt = Date.now(); qp.items = files.map(item); } // อัปเดตทุกครึ่งวินาที ไม่ให้รายการกระตุก
+          }
+        } catch (e) {
+          if (!closed) qp.hide();
+          throw e;
+        }
+        if (closed) return; // ปิดก่อนอ่านเสร็จ: ไม่เก็บรายการที่ไม่ครบ
+        files.sort();
+        void context.workspaceState.update(key, { files, at: Date.now() });
+        qp.busy = false;
+        qp.items = [reload, ...files.map(item)];
+        qp.title = `${files.length} ไฟล์`;
       }),
     ),
 
