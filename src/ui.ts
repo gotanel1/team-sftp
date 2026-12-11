@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { Config } from './config';
 import { FileStat, describeConflict, sha1 } from './conflict';
@@ -56,7 +56,15 @@ export function serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
 export const busy = (key: string) => chains.has(key);
 
 export class DirtyError extends Error {}
-export const isDirty = (uri: vscode.Uri) => vscode.workspace.textDocuments.some(d => d.isDirty && d.uri.toString() === uri.toString());
+/** เทียบ URI ของไฟล์ในเครื่อง: บน Windows ไม่สนตัวพิมพ์เล็ก/ใหญ่ เพื่อจับไฟล์ที่เปิดค้างแม้เคสต่างจากเซิร์ฟเวอร์ */
+export const sameUri = (a: vscode.Uri, b: vscode.Uri, platform: string = process.platform): boolean => {
+  const sa = a.scheme ?? 'file';
+  const sb = b.scheme ?? 'file';
+  if (sa !== sb) return false;
+  if (platform === 'win32' && sa === 'file') return a.fsPath.toLowerCase() === b.fsPath.toLowerCase();
+  return a.toString() === b.toString();
+};
+export const isDirty = (uri: vscode.Uri) => vscode.workspace.textDocuments.some(d => d.isDirty && sameUri(d.uri, uri));
 export const dirtyMessage = (rel: string) => `${rel} มีการแก้ที่ยังไม่ได้ save ให้ save ก่อนแล้วลองอีกครั้ง`;
 
 export async function readLocal(uri: vscode.Uri): Promise<Buffer | undefined> {
@@ -68,21 +76,60 @@ export async function readLocal(uri: vscode.Uri): Promise<Buffer | undefined> {
   }
 }
 
+const WIN_LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_DELAYS = [30, 60, 120, 240, 400];
+
+/**
+ * เขียนไฟล์ลงเครื่องอย่างปลอดภัยโดยไม่ลบไฟล์เดิมก่อน:
+ * - ไม่ใช้ `vscode.workspace.fs.rename(..., { overwrite: true })` เพราะบน Windows VS Code จะลบไฟล์ปลายทางก่อนแล้วค่อย rename
+ *   ถ้า Windows Defender / โปรแกรมอื่นล็อกไฟล์ชั่วคราวจะทำให้ไฟล์ต้นฉบับหายไปเลย
+ * - ใช้ `fs.rename` (MoveFileExW) พร้อม retry เมื่อติด lock และถ้ายังติด open-handle จะ fallback เขียนทับ in-place แทน
+ */
+export async function safeWriteLocalFile(
+  uri: vscode.Uri,
+  content: Uint8Array,
+  beforeReplace?: () => void,
+  renameFn: (from: string, to: string) => Promise<void> = rename,
+  sleepFn: (ms: number) => Promise<void> = ms => new Promise(r => setTimeout(r, ms)),
+): Promise<void> {
+  const tmp = vscode.Uri.file(`${uri.fsPath}.${randomBytes(4).toString('hex')}${TMP_EXT}`);
+  let tmpCleaned = false;
+  try {
+    await vscode.workspace.fs.writeFile(tmp, content); // สร้างโฟลเดอร์แม่ให้อัตโนมัติ และไม่ทำให้เกิด onDidSave
+    beforeReplace?.();
+    let lastLockErr: unknown;
+    for (let i = 0; ; i++) {
+      try {
+        await renameFn(tmp.fsPath, uri.fsPath);
+        tmpCleaned = true;
+        return;
+      } catch (e: any) {
+        if (!WIN_LOCK_CODES.has(e?.code)) throw e;
+        lastLockErr = e;
+        if (i >= RENAME_DELAYS.length) break;
+        await sleepFn(RENAME_DELAYS[i]);
+      }
+    }
+    // ยังติด EPERM/EBUSY (เช่น มี process อื่นเปิดไฟล์ค้างแบบไม่ยอมให้ rename): เขียนทับ in-place แทนการลบไฟล์เดิม
+    beforeReplace?.();
+    try {
+      await vscode.workspace.fs.writeFile(uri, content);
+    } catch {
+      throw lastLockErr;
+    }
+    await rm(tmp.fsPath, { force: true }).catch(() => {});
+    tmpCleaned = true;
+  } catch (e) {
+    if (!tmpCleaned) await rm(tmp.fsPath, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
 /** ทางเดียวที่เขียนไฟล์ในเครื่องจากเซิร์ฟเวอร์: ไม่เขียนทับ editor ที่ยังไม่ save และขยับ base หลังเขียนสำเร็จเท่านั้น */
 export async function writeLocal(a: App, rel: string, uri: vscode.Uri, content: Uint8Array, remote: Fetched): Promise<void> {
-  if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel));
-  await saveLocal(a.ctx, rel, remote, async () => {
-    // เขียนลง temp แล้ว rename ทับ: เขียนพังกลางทาง (disk เต็ม) ไฟล์เดิมยังอยู่ครบ ไม่ใช่ไฟล์ขาดที่ sync จะอัปโหลดขึ้นไป
-    const tmp = vscode.Uri.file(`${uri.fsPath}.${randomBytes(4).toString('hex')}${TMP_EXT}`);
-    try {
-      await vscode.workspace.fs.writeFile(tmp, content); // ไม่ทำให้เกิด onDidSave
-      if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel)); // ตรวจซ้ำ: อาจเริ่มพิมพ์ระหว่างเขียน temp
-      await vscode.workspace.fs.rename(tmp, uri, { overwrite: true });
-    } catch (e) {
-      await Promise.resolve(vscode.workspace.fs.delete(tmp)).catch(() => {});
-      throw e;
-    }
-  });
+  const checkClean = () => { if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel)); };
+  checkClean();
+  await saveLocal(a.ctx, rel, remote, () => safeWriteLocalFile(uri, content, checkClean));
   a.changed.delete(rel);
   a.unsent.delete(rel); // ไฟล์ในเครื่องตรงกับเซิร์ฟเวอร์แล้ว ไม่มีอะไรค้างส่ง
 }
@@ -139,12 +186,18 @@ export async function uploadFlow(a: App, rel: string, uri: vscode.Uri, interacti
       try { prevBase = await a.ctx.bases.content(rel); } catch { prevBase = undefined; }
     }
     const t0 = Date.now();
-    const r = await tryUpload(a.ctx, rel, local).catch(e => {
-      a.log?.(`UPLOAD FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
-      a.unsent.add(rel);
-      a.refreshStatus();
-      throw e;
-    });
+    const spin = vscode.window.setStatusBarMessage(`$(sync~spin) กำลังอัปโหลด ${rel}…`);
+    let r;
+    try {
+      r = await tryUpload(a.ctx, rel, local).catch(e => {
+        a.log?.(`UPLOAD FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
+        a.unsent.add(rel);
+        a.refreshStatus();
+        throw e;
+      });
+    } finally {
+      spin.dispose();
+    }
     const ms = Date.now() - t0;
     if (r.kind === 'uploaded') {
       if (prevBase && sha1(prevBase) !== sha1(local)) {
@@ -275,6 +328,7 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
   const step = await serial(rel, async (): Promise<{ kind: 'done' } | { kind: 'dirty' } | { kind: 'confirm'; remote: Fetched; fetchMs: number }> => {
     if (isDirty(uri)) return { kind: 'dirty' };
     const t0 = Date.now();
+    const spin = vscode.window.setStatusBarMessage(`$(sync~spin) กำลังดาวน์โหลด ${rel}…`);
     try {
       const remote = await fetchRemote(a.ctx, rel);
       const local = await readLocal(uri);
@@ -287,10 +341,13 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
       a.pending.delete(rel);
       a.refreshStatus();
       a.log?.(`DOWNLOAD OK ${rel} (${Date.now() - t0}ms)`);
+      vscode.window.setStatusBarMessage(`$(check) ดาวน์โหลด ${rel}`, 3000);
       return { kind: 'done' };
     } catch (e: any) {
       a.log?.(`DOWNLOAD FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
       throw e;
+    } finally {
+      spin.dispose();
     }
   });
   if (step.kind === 'dirty') {
@@ -310,6 +367,7 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
       a.pending.delete(rel);
       a.refreshStatus();
       a.log?.(`DOWNLOAD OK ${rel} (${step.fetchMs + (Date.now() - t1)}ms)`);
+      vscode.window.setStatusBarMessage(`$(check) ดาวน์โหลด ${rel}`, 3000);
       return false;
     } catch (e: any) {
       a.log?.(`DOWNLOAD FAIL ${rel} (${step.fetchMs + (Date.now() - t1)}ms): ${e?.message ?? e}`);

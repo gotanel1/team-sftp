@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { ago, sha1 } from './conflict';
 import { readMeta } from './meta';
+import { isRetryable } from './remote';
 import { App, busy, downloadFlow, serial, showDiff } from './ui';
 
 interface Found { key: string; who: string; theirs: Buffer }
@@ -46,31 +47,33 @@ export class Watcher implements vscode.Disposable {
     try {
       for (const uri of this.openFileUris()) {
         if (this.disposed) return;
-        await this.check(uri);
+        const ok = await this.check(uri);
+        if (!ok) return; // เน็ตหลุด/timeout: หยุดรอบนี้ทันที ไม่ไล่ยิงแท็บที่เหลือให้บล็อกคิว Upload/Download
       }
     } finally {
       this.checking = false;
     }
   }
 
-  private async check(uri: vscode.Uri) {
-    if (this.disposed) return;
+  private async check(uri: vscode.Uri): Promise<boolean> {
+    if (this.disposed) return true;
     const a = this.app();
     const rel = this.relOf(uri);
     // busy: ไฟล์กำลังอัปโหลด/ดาวน์โหลดอยู่ รอบหน้าค่อยดู
-    if (!a || !rel || a.ignored(rel) || a.pending.has(rel) || busy(rel)) return;
+    if (!a || !rel || a.ignored(rel) || a.pending.has(rel) || busy(rel)) return true;
     let found: Found | undefined;
     try {
       // serial: ไม่ตรวจระหว่างที่ไฟล์นี้กำลังอัปโหลด ไม่งั้นจะเห็นไฟล์ที่ตัวเองเพิ่งอัปเป็นของคนอื่น
       found = await serial(rel, () => this.detect(a, rel));
-    } catch {
-      return; // ออฟไลน์หรือเซิร์ฟเวอร์มีปัญหา: status bar บอกอยู่แล้ว รอบหน้าค่อยลองใหม่
+    } catch (e) {
+      return !isRetryable(e); // ออฟไลน์หรือ timeout: คืน false เพื่อหยุดรอบ checkAll ทันที
     }
-    if (!found || this.disposed || this.app() !== a) return;
+    if (!found || this.disposed || this.app() !== a) return true;
     this.notified.set(rel, found.key);
     a.changed.add(rel);
     a.refreshStatus();
     void this.alert(a, rel, found); // ไม่รอคนกด จะได้ไม่ค้างรอบตรวจ
+    return true;
   }
 
   private async detect(a: App, rel: string): Promise<Found | undefined> {

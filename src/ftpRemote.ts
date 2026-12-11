@@ -5,7 +5,7 @@ import { posix } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { FileStat } from './conflict';
-import { ListOptions, RemoteEntry, RemoteFs, TMP_EXT, closedError, isRetryable, renameAside, safeName } from './remote';
+import { ListOptions, REMOTE_TIMEOUTS, RemoteEntry, RemoteFs, TMP_EXT, closedError, isRetryable, renameAside, safeName, withTimeout } from './remote';
 
 export interface FtpOptions {
   host: string;
@@ -25,8 +25,11 @@ const hex = () => randomBytes(4).toString('hex');
 const toSeconds = (ms: number) => Math.floor(ms / 1000) * 1000;
 const mlsxDate = (v: string) => Date.UTC(+v.slice(0, 4), +v.slice(4, 6) - 1, +v.slice(6, 8), +v.slice(8, 10), +v.slice(10, 12), +v.slice(12, 14));
 
+const RETRY_BACKOFF_MS = [500, 1500, 3000];
+
 export class FtpRemote implements RemoteFs {
   private client?: Client;
+  private lastActivity = 0;
   private pinned?: string; // fingerprint ใบรับรองของ control connection ที่ผ่าน TOFU แล้ว data connection ต้องตรงกัน
   private mlst = false;
   private tail: Promise<unknown> = Promise.resolve();
@@ -39,43 +42,54 @@ export class FtpRemote implements RemoteFs {
     private opts: FtpOptions,
     private root: string,
     private sleep = (ms: number) => new Promise(r => setTimeout(r, ms)),
-    private newClient = () => new Client(10_000),
+    private newClient = () => new Client(15_000),
   ) {}
 
   abs(rel: string) {
     return posix.join(this.root, rel);
   }
 
-  private async connect(): Promise<Client> {
+  private async connect(): Promise<{ client: Client; reused: boolean }> {
     if (this.closed) throw closedError();
-    if (this.client && !this.client.closed) return this.client;
+    if (this.client && !this.client.closed) {
+      if (this.lastActivity > 0 && Date.now() - this.lastActivity > REMOTE_TIMEOUTS.idleReconnectMs) {
+        this.drop(); // ปล่อยว่างนานเกิน: ปิดแล้วต่อใหม่ทันที กันส่งคำสั่งเข้า socket ที่โดน NAT/เซิร์ฟเวอร์ตัดเงียบ
+      } else {
+        return { client: this.client, reused: true };
+      }
+    }
     const c = (this.client = this.newClient());
     const { host, port, username, password, secure, certVerifier } = this.opts;
-    await c.connect(host, port);
-    if (secure) {
-      // ใบรับรองของเซิร์ฟเวอร์ทั่วไปมัก self-signed หรือออกให้ชื่ออื่น จึงไม่ตรวจแบบ CA แต่จำ fingerprint แบบ host key ของ SSH แทน
-      await c.useTLS({ host, rejectUnauthorized: false, checkServerIdentity: () => undefined })
-        .catch(e => { throw isRetryable(e) ? e : Object.assign(e, { tlsFailed: true }); });
-      // ตรวจก่อน login: ถ้าเป็นเครื่องปลอมหรือไม่มีใบรับรอง รหัสผ่านต้องไม่ถูกส่งไป
-      const fp = (c.ftp.socket as TLSSocket).getPeerCertificate?.()?.fingerprint256;
-      if (!fp) {
-        c.close();
-        throw hostDenied(host, fp);
+    // ครอบ connect + useTLS (upgradeSocket ของ basic-ftp ไม่มี timeout!) + login ด้วย hard timeout
+    const open = async () => {
+      await c.connect(host, port);
+      if (secure) {
+        // ใบรับรองของเซิร์ฟเวอร์ทั่วไปมัก self-signed หรือออกให้ชื่ออื่น จึงไม่ตรวจแบบ CA แต่จำ fingerprint แบบ host key ของ SSH แทน
+        await c.useTLS({ host, rejectUnauthorized: false, checkServerIdentity: () => undefined })
+          .catch(e => { throw isRetryable(e) ? e : Object.assign(e, { tlsFailed: true }); });
+        // ตรวจก่อน login: ถ้าเป็นเครื่องปลอมหรือไม่มีใบรับรอง รหัสผ่านต้องไม่ถูกส่งไป
+        const fp = (c.ftp.socket as TLSSocket).getPeerCertificate?.()?.fingerprint256;
+        if (!fp) {
+          c.close();
+          throw hostDenied(host, fp);
+        }
+        if (certVerifier && !certVerifier(fp)) {
+          c.close();
+          throw hostDenied(host, fp);
+        }
+        this.pinned = fp;
+        this.pinDataConnections(c);
       }
-      if (certVerifier && !certVerifier(fp)) {
-        c.close();
-        throw hostDenied(host, fp);
-      }
-      this.pinned = fp;
-      this.pinDataConnections(c);
-    }
-    await c.login(username, password);
-    await c.useDefaultSettings();
-    this.mlst = c.availableListCommands[0] === 'MLSD'; // useDefaultSettings เลือก MLSD เมื่อ FEAT มี MLST
-    // ensureDir/cd เปลี่ยน cwd: root แบบ relative ต้องแปลงเป็น path เต็มครั้งเดียว ไม่งั้นจะลึกลงไปเรื่อยๆ
-    if (!this.root.startsWith('/')) this.root = posix.join(await c.pwd(), this.root);
-    if (this.closed) { this.drop(); throw closedError(); }
-    return c;
+      await c.login(username, password);
+      await c.useDefaultSettings();
+      this.mlst = c.availableListCommands[0] === 'MLSD'; // useDefaultSettings เลือก MLSD เมื่อ FEAT มี MLST
+      // ensureDir/cd เปลี่ยน cwd: root แบบ relative ต้องแปลงเป็น path เต็มครั้งเดียว ไม่งั้นจะลึกลงไปเรื่อยๆ
+      if (!this.root.startsWith('/')) this.root = posix.join(await c.pwd(), this.root);
+      if (this.closed) { this.drop(); throw closedError(); }
+      return c;
+    };
+    await withTimeout(open(), REMOTE_TIMEOUTS.connectMs, 'FTP connect', () => this.drop());
+    return { client: c, reused: false };
   }
 
   /**
@@ -96,8 +110,19 @@ export class FtpRemote implements RemoteFs {
           const fp = s.getPeerCertificate?.()?.fingerprint256;
           if (!this.pinned || !fp || fp !== this.pinned) s.destroy(hostDenied(this.opts.host, fp));
         };
-        if ((s as any).getCipher?.() !== undefined) check();
-        else s.once('secureConnect', check);
+        if ((s as any).getCipher?.() !== undefined) {
+          check();
+        } else {
+          // กัน TLS handshake บน data connection ค้าง (เช่น Plesk/firewall ตัด passive port) ไม่ให้รอจนครบ transferMs
+          const timer = setTimeout(() => {
+            s.destroy(Object.assign(new Error('Timeout (FTPS data handshake)'), { code: 'ETIMEDOUT' }));
+          }, REMOTE_TIMEOUTS.connectMs);
+          timer.unref?.();
+          const clear = () => clearTimeout(timer);
+          s.once('close', clear);
+          s.once('error', clear);
+          s.once('secureConnect', () => { clear(); check(); });
+        }
         return res;
       },
       set: v => { strategy = v; }, // basic-ftp เปลี่ยนเป็น strategy (EPSV/PASV) ที่ใช้ได้หลังลองครั้งแรก
@@ -108,27 +133,38 @@ export class FtpRemote implements RemoteFs {
     this.client?.close();
     this.client = undefined;
     this.pinned = undefined;
+    this.lastActivity = 0;
   }
 
   /** basic-ftp รันได้ทีละงาน: ทุกงานต่อคิวเดียวกัน retry เฉพาะ error ของ connection แบบเดียวกับ Remote */
-  private run<T>(fn: (c: Client) => Promise<T>): Promise<T> {
+  private run<T>(fn: (c: Client) => Promise<T>, timeoutMs = REMOTE_TIMEOUTS.opMs): Promise<T> {
     if (this.closed) return Promise.reject(closedError());
     const inside = this.current.getStore();
     // คำสั่งซ้อนในงานที่กำลังรันใช้ client เดียวกัน ต้องเรียกทีละคำสั่ง (await) ห้าม Promise.all
     if (inside) return fn(inside); // error ขึ้นไปให้งานข้างนอก retry ทั้งงาน
-    const task = this.tail.then(() => this.attempt(fn));
+    const task = this.tail.then(() => this.attempt(fn, timeoutMs));
     this.tail = task.catch(() => {});
     return task;
   }
 
-  private async attempt<T>(fn: (c: Client) => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt++) {
+  private async attempt<T>(fn: (c: Client) => Promise<T>, timeoutMs: number): Promise<T> {
+    let retriedStale = false;
+    for (let attempt = 0; ; ) {
       if (this.closed) throw closedError();
       let c: Client | undefined;
+      let reused = false;
       try {
-        c = await this.connect();
+        const res = await this.connect();
+        c = res.client;
+        reused = res.reused;
         if (this.closed) { this.drop(); throw closedError(); }
-        const result = await this.current.run(c, () => fn(c!));
+        const result = await withTimeout(
+          this.current.run(c, () => fn(c!)),
+          timeoutMs,
+          'FTP operation',
+          () => this.drop(),
+        );
+        this.lastActivity = Date.now();
         this.onOffline?.(false);
         return result;
       } catch (e) {
@@ -136,8 +172,14 @@ export class FtpRemote implements RemoteFs {
         const retryable = isRetryable(e);
         if (retryable || !c) this.drop(); // connection ใช้ไม่ได้ (หลุด หรือ connect/login ไม่สำเร็จ)
         if (!retryable) throw e;
-        if (attempt >= 3) { this.onOffline?.(true); throw e; }
-        await this.sleep(1000 * 2 ** attempt);
+        // connection เดิมที่เปิดค้างไว้ถูกเซิร์ฟเวอร์ตัด (421/FIN/timeout): ต่อใหม่ทันทีไม่ต้องรอ sleep
+        if (reused && !retriedStale) {
+          retriedStale = true;
+          continue;
+        }
+        if (attempt >= RETRY_BACKOFF_MS.length) { this.onOffline?.(true); throw e; }
+        await this.sleep(RETRY_BACKOFF_MS[attempt]);
+        attempt++;
       }
     }
   }
@@ -185,11 +227,17 @@ export class FtpRemote implements RemoteFs {
     return this.run(async c => {
       // ถามก่อนว่ามีไฟล์ไหม: RETR ไฟล์ที่ไม่มี เซิร์ฟเวอร์ตอบ 550 แล้วตัด data connection ที่เปิดรอไว้
       // basic-ftp จะได้ 550 หรือ error ของ socket แล้วแต่อะไรมาก่อน ซึ่งอย่างหลังดูเหมือนเน็ตหลุด
-      await c.size(this.abs(rel));
+      const abs = this.abs(rel);
+      const expectedSize = await c.size(abs);
       const chunks: Buffer[] = [];
-      await c.downloadTo(new Writable({ write(chunk, _, done) { chunks.push(chunk); done(); } }), this.abs(rel));
-      return Buffer.concat(chunks);
-    });
+      await c.downloadTo(new Writable({ write(chunk, _, done) { chunks.push(chunk); done(); } }), abs);
+      const data = Buffer.concat(chunks);
+      // กัน data connection หลุดกลางทางแล้ว basic-ftp คืน 0 ไบต์ทั้งที่ไฟล์มีเนื้อหา: retry บน connection ใหม่
+      if (expectedSize > 0 && data.length === 0) {
+        throw Object.assign(new Error(`Incomplete download of ${rel}: expected ${expectedSize} bytes, got 0`), { code: 'ECONNRESET' });
+      }
+      return data;
+    }, REMOTE_TIMEOUTS.transferMs);
   }
 
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat> {
@@ -214,7 +262,7 @@ export class FtpRemote implements RemoteFs {
       const s = await this.statOf(c, dst);
       if (!s) throw new Error(`${rel} หายไปหลังอัปโหลด`);
       return s;
-    });
+    }, REMOTE_TIMEOUTS.transferMs);
   }
 
   writeFile(rel: string, data: Buffer): Promise<void> {

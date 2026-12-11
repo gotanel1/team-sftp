@@ -1585,4 +1585,46 @@ describe('copyRemotePath, showLog, and testConnection', () => {
     expect(win.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining('เชื่อมต่อสำเร็จ'), 'ดู Log');
     expect(h.output.show).toHaveBeenCalledWith(true);
   });
+
+  it('reconnect resets active connection, logs RECONNECT, and refreshes status', async () => {
+    const h = await setupWorkspace();
+    await h.tree.getChildren();
+    expect(remoteInstances).toHaveLength(1);
+
+    await h.commands.get('teamSftp.reconnect')!();
+    expect(remoteInstances[0].end).toHaveBeenCalledOnce();
+    expect(h.output.lines.some(l => l.includes('RECONNECT'))).toBe(true);
+    expect(win.setStatusBarMessage).toHaveBeenCalledWith(expect.stringContaining('รีเซ็ตการเชื่อมต่อ'), 3000);
+  });
+
+  it('right-click download does not trigger unnecessary Remote Explorer refresh', async () => {
+    const h = await setupWorkspace();
+    const refreshSpy = vi.fn();
+    h.tree.onDidChangeTreeData(refreshSpy);
+
+    const file = join(h.dir, 'index.php');
+    await writeFile(file, 'local');
+    await h.commands.get('teamSftp.download')!(vscode.Uri.file(file));
+
+    expect(ui.downloadFlow).toHaveBeenCalledWith(expect.anything(), 'index.php', vscode.Uri.file(file));
+    expect(refreshSpy).not.toHaveBeenCalled();
+  });
+
+  it('syncFolder and downloadFolder forward isCancelled callback to buildPlan and walkRemote', async () => {
+    const h = await setupWorkspace();
+    vi.spyOn(win, 'withProgress').mockImplementation(async (_opts: any, task: any) => {
+      const token = { isCancellationRequested: true };
+      return task({ report() {} }, token);
+    });
+
+    await h.commands.get('teamSftp.syncFolder')!();
+    const buildPlanCancel = vi.mocked(sync.buildPlan).mock.calls.at(-1)?.[4];
+    expect(typeof buildPlanCancel).toBe('function');
+    expect(buildPlanCancel?.()).toBe(true);
+
+    await h.commands.get('teamSftp.downloadFolder')!();
+    const walkCancel = vi.mocked(sync.walkRemote).mock.calls.at(-1)?.[5];
+    expect(typeof walkCancel).toBe('function');
+    expect(walkCancel?.()).toBe(true);
+  });
 });

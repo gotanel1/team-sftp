@@ -42,9 +42,39 @@ const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCON
 // ข้อความ connection หลุดของ ssh2-sftp-client/ssh2 ซึ่งขึ้นต้นหลัง "name: " เสมอ และของ basic-ftp ซึ่งเป็นข้อความทั้งก้อน (reply ของ FTP ขึ้นต้นด้วยเลข)
 // จึงไม่ไปตรงกับชื่อไฟล์ใน path
 const RETRY_TEXT = /(^|: )((No SFTP connection|Not connected|Unexpected (end|close) event|No response from server|Timed out while waiting for handshake)\b|Client is closed|Server sent FIN packet|Server closed connection unexpectedly|Socket closed due to transmission error|Timeout (\((control|data) socket\)|when trying to open data connection))/i;
-/** retry เฉพาะ error ของ connection (ต่อใหม่แล้วอาจหาย) รวม FTP 421 (เซิร์ฟเวอร์ปิด connection) ส่วน 530/550 ฯลฯ ไม่ retry */
-export const isRetryable = (e: any) => e?.retry !== false && (RETRY_CODES.has(e?.code) || e?.code === 421 || RETRY_TEXT.test(String(e?.message ?? e)));
+/** retry เฉพาะ error ของ connection (ต่อใหม่แล้วอาจหาย) รวม FTP 421 (ปิด connection) และ 425/426 (data connection / TLS session หลุด) ส่วน 530/550 ฯลฯ ไม่ retry */
+export const isRetryable = (e: any) =>
+  e?.retry !== false && (RETRY_CODES.has(e?.code) || e?.code === 421 || e?.code === 425 || e?.code === 426 || RETRY_TEXT.test(String(e?.message ?? e)));
 export const closedError = () => Object.assign(new Error('Connection closed'), { retry: false });
+
+export const REMOTE_TIMEOUTS = {
+  connectMs: 15_000,
+  opMs: 25_000,
+  transferMs: 300_000,
+  idleReconnectMs: 90_000,
+};
+
+const RETRY_BACKOFF_MS = [500, 1500, 3000];
+
+/** ตัดคำสั่งที่ค้างเงียบๆ (เช่น NAT ตัดสายหรือ TLS handshake ค้าง) ไม่ให้คิวหมุนค้างตลอดกาล */
+export function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void): Promise<T> {
+  if (!(ms > 0)) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      try { onTimeout?.(); } catch { /* ignore */ }
+      reject(Object.assign(new Error(`Timeout (${label})`), { code: 'ETIMEDOUT' }));
+    }, ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+function forceCloseSftp(c: SftpClient | undefined) {
+  if (!c) return;
+  try { (c as any).client?.destroy?.(); } catch { /* ignore */ }
+  void c.end().catch(() => {});
+}
 
 /**
  * rename ทับไม่ได้: ย้ายของเดิมไปเป็น .bak ก่อน ลบได้เมื่อของใหม่เข้าที่แล้วเท่านั้น ถ้าไม่สำเร็จย้ายของเดิมกลับ
@@ -72,6 +102,7 @@ export const safeName = (n: string) => n !== '' && n !== '.' && n !== '..' && !/
 
 export class Remote implements RemoteFs {
   private conn?: Promise<SftpClient>;
+  private lastActivity = 0;
   private tail: Promise<unknown> = Promise.resolve();
   // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) ใช้ connection เดิมเลย ไม่รอคิวตัวเองจน deadlock และไม่ retry ซ้อน
   private current = new AsyncLocalStorage<SftpClient>();
@@ -89,58 +120,89 @@ export class Remote implements RemoteFs {
     return posix.join(this.root, rel);
   }
 
-  /** ใช้ connection เดียวกันสำหรับงานที่ต่อคิว */
-  private connect(): Promise<SftpClient> {
-    if (this.closed) return Promise.reject(closedError());
-    if (!this.conn) {
-      const c = this.newClient();
-      const p = c.connect({ ...this.opts, readyTimeout: 10_000 }).then(() => c);
-      c.on('close', () => { if (this.conn === p) this.conn = undefined; });
-      this.conn = p;
+  /** ใช้ connection เดียวกันสำหรับงานที่ต่อคิว; ถ้าปล่อยว่างนานเกิน idleReconnectMs ตัดต่อใหม่กัน NAT ตัดเงียบ */
+  private connect(): { conn: Promise<SftpClient>; reused: boolean } {
+    if (this.closed) return { conn: Promise.reject(closedError()), reused: false };
+    if (this.conn && this.lastActivity > 0 && Date.now() - this.lastActivity > REMOTE_TIMEOUTS.idleReconnectMs) {
+      const stale = this.conn;
+      this.conn = undefined;
+      this.lastActivity = 0;
+      void stale.then(forceCloseSftp, () => {});
     }
-    return this.conn;
+    if (this.conn) return { conn: this.conn, reused: true };
+    const c = this.newClient();
+    const connectPromise = c.connect({
+      ...this.opts,
+      readyTimeout: REMOTE_TIMEOUTS.connectMs,
+      keepaliveInterval: 15_000,
+      keepaliveCountMax: 3,
+    }).then(() => c);
+    const p = withTimeout(connectPromise, REMOTE_TIMEOUTS.connectMs, 'SFTP connect', () => {
+      if (this.conn === p) this.conn = undefined;
+      forceCloseSftp(c);
+    });
+    c.on('close', () => { if (this.conn === p) this.conn = undefined; });
+    this.conn = p;
+    return { conn: p, reused: false };
   }
 
   /** ssh2-sftp-client ใช้ flag/temp listener ร่วมกันบน client เดียว: ต่อคิวทีละงาน และให้คำสั่งซ้อนในงานเดิมใช้ client เดิมผ่าน AsyncLocalStorage */
-  private run<T>(fn: (c: SftpClient) => Promise<T>): Promise<T> {
+  private run<T>(fn: (c: SftpClient) => Promise<T>, timeoutMs = REMOTE_TIMEOUTS.opMs): Promise<T> {
     if (this.closed) return Promise.reject(closedError());
     const inside = this.current.getStore();
     if (inside) return fn(inside); // error ขึ้นไปให้งานข้างนอก retry ทั้งงาน
-    const task = this.tail.then(() => this.attempt(fn));
+    const task = this.tail.then(() => this.attempt(fn, timeoutMs));
     this.tail = task.catch(() => {});
     return task;
   }
 
-  private async attempt<T>(fn: (c: SftpClient) => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt++) {
+  private async attempt<T>(fn: (c: SftpClient) => Promise<T>, timeoutMs: number): Promise<T> {
+    let retriedStale = false;
+    for (let attempt = 0; ; ) {
       if (this.closed) throw closedError();
-      const conn = this.connect();
+      const { conn, reused } = this.connect();
       let c: SftpClient | undefined;
       try {
         c = await conn;
         if (this.closed) {
           if (this.conn === conn) this.conn = undefined;
-          await c.end().catch(() => {});
+          forceCloseSftp(c);
           throw closedError();
         }
-        const result = await this.current.run(c, () => fn(c!));
+        const result = await withTimeout(
+          this.current.run(c, () => fn(c!)),
+          timeoutMs,
+          'SFTP operation',
+          () => {
+            if (this.conn === conn) this.conn = undefined;
+            forceCloseSftp(c);
+          },
+        );
+        this.lastActivity = Date.now();
         this.onOffline?.(false);
         return result;
       } catch (e) {
         if (this.closed) {
           if (this.conn === conn) this.conn = undefined;
-          await c?.end().catch(() => {});
+          forceCloseSftp(c);
           throw closedError();
         }
         const retryable = isRetryable(e);
         // connection ใช้ไม่ได้ (หลุด หรือ connect ไม่สำเร็จ): ทิ้งเฉพาะตัวที่ call นี้ใช้
         if (retryable || !c) {
           if (this.conn === conn) this.conn = undefined;
-          await c?.end().catch(() => {});
+          this.lastActivity = 0;
+          forceCloseSftp(c);
         }
         if (!retryable) throw e;
-        if (attempt >= 3) { this.onOffline?.(true); throw e; }
-        await this.sleep(1000 * 2 ** attempt);
+        // connection เดิมที่เปิดค้างไว้ถูกตัด/timeout: ต่อใหม่ทันทีไม่ต้องรอ sleep และไม่หักรอบ retry
+        if (reused && !retriedStale) {
+          retriedStale = true;
+          continue;
+        }
+        if (attempt >= RETRY_BACKOFF_MS.length) { this.onOffline?.(true); throw e; }
+        await this.sleep(RETRY_BACKOFF_MS[attempt]);
+        attempt++;
       }
     }
   }
@@ -157,7 +219,7 @@ export class Remote implements RemoteFs {
   }
 
   get(rel: string): Promise<Buffer> {
-    return this.run(async c => (await c.get(this.abs(rel))) as Buffer);
+    return this.run(async c => (await c.get(this.abs(rel))) as Buffer, REMOTE_TIMEOUTS.transferMs);
   }
 
   /** อัปโหลดเป็น .sftp-tmp ก่อน เรียก beforeRename (โยน error เพื่อยกเลิก) แล้วค่อย rename ทับ */
@@ -199,7 +261,7 @@ export class Remote implements RemoteFs {
       }
       const s = await c.stat(dst);
       return { mtime: s.modifyTime, size: s.size };
-    });
+    }, REMOTE_TIMEOUTS.transferMs);
   }
 
   writeFile(rel: string, data: Buffer): Promise<void> {

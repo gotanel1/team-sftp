@@ -12,11 +12,21 @@ async function readOrUndefined<T>(read: () => Promise<T>): Promise<T | undefined
   }
 }
 
+const WIN_LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
 async function writeAtomic(path: string, data: Buffer | string): Promise<void> {
   const tmp = `${path}.${randomBytes(4).toString('hex')}.tmp`;
   try {
     await writeFile(tmp, data);
-    await rename(tmp, path);
+    for (let i = 0; ; i++) {
+      try {
+        await rename(tmp, path);
+        return;
+      } catch (e: any) {
+        if (!WIN_LOCK_CODES.has(e?.code) || i >= 4) throw e;
+        await new Promise(r => setTimeout(r, 30 * (i + 1)));
+      }
+    }
   } catch (e) {
     await rm(tmp, { force: true }).catch(() => {});
     throw e;

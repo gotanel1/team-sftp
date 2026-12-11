@@ -74,7 +74,14 @@ export interface Fetched { stat: FileStat; data: Buffer }
 export async function fetchRemote(ctx: Ctx, rel: string): Promise<Fetched> {
   const stat = await ctx.remote.stat(rel);
   if (!stat) throw new Error(`ไม่มีไฟล์ ${rel} บนเซิร์ฟเวอร์`);
-  return { stat, data: await ctx.remote.get(rel) };
+  const data = await ctx.remote.get(rel);
+  // กันข้อมูลขาดกลางทาง (เช่น data channel ของ FTP หลุดแล้วคืน 0 ไบต์) ไม่ให้เขียนทับไฟล์ในเครื่องจนว่างเปล่า
+  if (stat.size > 0 && data.length === 0) {
+    const again = await ctx.remote.stat(rel);
+    if (again && again.size === 0) return { stat: again, data };
+    throw new Error(`ดาวน์โหลด ${rel} ไม่สมบูรณ์ (เซิร์ฟเวอร์มี ${stat.size} ไบต์ แต่ได้รับ 0 ไบต์) ยกเลิกการเขียนทับไฟล์ในเครื่อง`);
+  }
+  return { stat, data };
 }
 
 /** เขียนไฟล์ในเครื่องก่อน แล้วค่อยให้ base = ของบนเซิร์ฟเวอร์ ถ้าเขียนไม่สำเร็จ base ต้องไม่ขยับ ไม่งั้นงานในเครื่องจะดูเหมือน sync แล้ว */

@@ -44,12 +44,19 @@ export async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<vo
   await Promise.all(Array.from({ length: Math.min(n, queue.length) }, worker));
 }
 
-export async function walkLocal(root: string, ignored: (rel: string) => boolean, dir = ''): Promise<string[]> {
+export async function walkLocal(
+  root: string,
+  ignored: (rel: string) => boolean,
+  dir = '',
+  isCancelled?: () => boolean,
+): Promise<string[]> {
+  if (isCancelled?.()) return [];
   const out: string[] = [];
   for (const d of await readdir(join(root, dir), { withFileTypes: true })) {
+    if (isCancelled?.()) return out;
     const rel = posix.join(dir, d.name);
     if (ignored(rel)) continue;
-    if (d.isDirectory()) out.push(...(await walkLocal(root, ignored, rel)));
+    if (d.isDirectory()) out.push(...(await walkLocal(root, ignored, rel, isCancelled)));
     else if (d.isFile()) out.push(rel);
   }
   return out;
@@ -61,8 +68,10 @@ export async function walkRemote(
   dir = '',
   out = new Map<string, FileStat>(),
   onError?: (dir: string, err: unknown) => void,
+  isCancelled?: () => boolean,
 ): Promise<Map<string, FileStat>> {
   const walk = async (d: string, isRoot: boolean): Promise<void> => {
+    if (isCancelled?.()) return;
     let entries: RemoteEntry[];
     try {
       entries = await remote.list(d);
@@ -72,6 +81,7 @@ export async function walkRemote(
       return;
     }
     for (const e of entries) {
+      if (isCancelled?.()) return;
       if (ignored(e.rel)) continue;
       if (e.isDir) await walk(e.rel, false);
       else out.set(e.rel, e.stat);
@@ -87,11 +97,15 @@ export async function buildPlan(
   root: string,
   ignored: (rel: string) => boolean,
   onError?: (dir: string, err: unknown) => void,
+  isCancelled?: () => boolean,
 ): Promise<Plan> {
-  const locals = new Set(await walkLocal(root, ignored));
-  const remotes = await walkRemote(ctx.remote, ignored, '', new Map(), onError);
   const plan: Plan = { upload: [], download: [], conflict: [], deleted: [], skip: [] };
+  const locals = new Set(await walkLocal(root, ignored, '', isCancelled));
+  if (isCancelled?.()) return plan;
+  const remotes = await walkRemote(ctx.remote, ignored, '', new Map(), onError, isCancelled);
+  if (isCancelled?.()) return plan;
   for (const rel of new Set([...locals, ...remotes.keys()])) {
+    if (isCancelled?.()) return plan;
     const local = locals.has(rel) ? { hash: sha1(await readFile(join(root, rel))) } : undefined;
     plan[classify({ rel, local, remote: remotes.get(rel), base: await ctx.bases.get(rel) })].push(rel);
   }
@@ -108,12 +122,15 @@ export async function findLocalChanged(
   bases: Pick<BaseStore, 'get'>,
   ignored: (rel: string) => boolean,
   onlyRels?: string[],
+  isCancelled?: () => boolean,
 ): Promise<LocalChange[]> {
+  if (isCancelled?.()) return [];
   const rels = onlyRels !== undefined
     ? [...new Set(onlyRels)].filter(rel => rel && !ignored(rel))
-    : await walkLocal(root, ignored);
+    : await walkLocal(root, ignored, '', isCancelled);
   const out: LocalChange[] = [];
   for (const rel of rels) {
+    if (isCancelled?.()) return out;
     let data: Buffer;
     try {
       data = await readFile(join(root, rel));

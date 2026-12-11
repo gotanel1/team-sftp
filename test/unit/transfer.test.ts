@@ -6,7 +6,7 @@ import { BaseStore } from '../../src/baseStore';
 import { sha1 } from '../../src/conflict';
 import { writeMeta } from '../../src/meta';
 import type { Remote, RemoteFs } from '../../src/remote';
-import { type Ctx, saveLocal } from '../../src/transfer';
+import { type Ctx, fetchRemote, saveLocal } from '../../src/transfer';
 
 const dirs: string[] = [];
 const ctx = async (): Promise<Ctx> => {
@@ -35,6 +35,26 @@ describe('saveLocal', () => {
     await saveLocal(c, 'a.txt', remote, async () => { baseDuringWrite = await c.bases.get('a.txt'); });
     expect(baseDuringWrite).toBeUndefined();
     expect(await c.bases.get('a.txt')).toEqual({ ...remote.stat, hash: sha1(remote.data) });
+  });
+});
+
+describe('fetchRemote', () => {
+  it('ปฏิเสธไฟล์ว่าง 0 ไบต์เมื่อ stat บนเซิร์ฟเวอร์ยังมีขนาด > 0 (กันดาวน์โหลดขาดแล้วทับไฟล์หาย)', async () => {
+    const c = await ctx();
+    c.remote = {
+      stat: vi.fn(async () => ({ mtime: 1000, size: 500 })),
+      get: vi.fn(async () => Buffer.alloc(0)),
+    } as unknown as Remote;
+    await expect(fetchRemote(c, 'index.php')).rejects.toThrow(/ไม่สมบูรณ์.*500.*0 ไบต์/);
+  });
+
+  it('ยอมรับไฟล์ 0 ไบต์ถ้า re-stat ยืนยันว่าไฟล์บนเซิร์ฟเวอร์ว่างจริง', async () => {
+    const c = await ctx();
+    const stat = vi.fn()
+      .mockResolvedValueOnce({ mtime: 1000, size: 500 })
+      .mockResolvedValueOnce({ mtime: 2000, size: 0 });
+    c.remote = { stat, get: vi.fn(async () => Buffer.alloc(0)) } as unknown as Remote;
+    expect(await fetchRemote(c, 'empty.php')).toEqual({ stat: { mtime: 2000, size: 0 }, data: Buffer.alloc(0) });
   });
 });
 

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { sha1 } from '../../src/conflict';
 import * as transfer from '../../src/transfer';
-import { App, BackupSink, DirtyError, busy, confirmProductionUpload, downloadFlow, showDiff, uploadFlow, writeLocal } from '../../src/ui';
+import { App, BackupSink, DirtyError, busy, confirmProductionUpload, downloadFlow, safeWriteLocalFile, sameUri, showDiff, uploadFlow, writeLocal } from '../../src/ui';
 
 vi.mock('vscode', async orig => {
   const m = await orig<typeof vscode>();
@@ -89,6 +89,67 @@ describe('writeLocal', () => {
     await expect(writeLocal(a, 'a.txt', uri, Buffer.from('remote'), { stat, data: Buffer.from('remote') })).rejects.toBeInstanceOf(DirtyError);
     expect(await readFile(file, 'utf8')).toBe('local\n');
     expect(await readdir(dir)).toEqual(['a.txt']);
+  });
+
+  it('safeWriteLocalFile does not call vscode.workspace.fs.rename, retries transient Windows EPERM/EBUSY, and falls back in-place without losing file', async () => {
+    const vsRename = vi.spyOn(ws.fs, 'rename');
+    const noSleep = async () => {};
+
+    // 1. Transient EBUSY succeeds on retry without calling vscode.workspace.fs.rename
+    let attempts = 0;
+    const { rename: realRename } = await import('node:fs/promises');
+    await safeWriteLocalFile(
+      uri,
+      Buffer.from('retried'),
+      undefined,
+      async (from, to) => {
+        if (++attempts <= 2) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+        await realRename(from, to);
+      },
+      noSleep,
+    );
+    expect(attempts).toBe(3);
+    expect(vsRename).not.toHaveBeenCalled();
+    expect(await readFile(file, 'utf8')).toBe('retried');
+    expect(await readdir(dir)).toEqual(['a.txt']);
+
+    // 2. Persistent EPERM falls back to in-place writeFile without ever deleting the original file
+    await safeWriteLocalFile(
+      uri,
+      Buffer.from('in-place'),
+      undefined,
+      async () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); },
+      noSleep,
+    );
+    expect(vsRename).not.toHaveBeenCalled();
+    expect(await readFile(file, 'utf8')).toBe('in-place');
+    expect(await readdir(dir)).toEqual(['a.txt']);
+
+    // 3. Even if rename AND in-place write both fail, original file stays intact and temp file is removed
+    const origWrite = ws.fs.writeFile.bind(ws.fs);
+    vi.spyOn(ws.fs, 'writeFile').mockImplementation(async (u: any, c: any) => {
+      if (u.fsPath === file) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return origWrite(u, c);
+    });
+    await expect(
+      safeWriteLocalFile(
+        uri,
+        Buffer.from('should-fail'),
+        undefined,
+        async () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); },
+        noSleep,
+      ),
+    ).rejects.toMatchObject({ code: 'EPERM' });
+    expect(await readFile(file, 'utf8')).toBe('in-place');
+    expect(await readdir(dir)).toEqual(['a.txt']);
+  });
+
+  it('sameUri compares file paths case-insensitively on win32 and case-sensitively on linux', () => {
+    const upper = vscode.Uri.file('C:\\Proj\\Index.php');
+    const lower = vscode.Uri.file('c:\\proj\\index.php');
+    expect(sameUri(upper, lower, 'win32')).toBe(true);
+    expect(sameUri(upper, lower, 'linux')).toBe(false);
+    expect(sameUri(vscode.Uri.from({ scheme: 'team-sftp-diff', path: '/a' }), vscode.Uri.file('/a'), 'win32')).toBe(false);
   });
 });
 
@@ -342,7 +403,7 @@ describe('uploadFlow', () => {
     await uploadFlow(a, 'a.txt', uri, true);
 
     expect(warn).toHaveBeenLastCalledWith('อัปโหลด a.txt แล้ว แต่บันทึกชื่อผู้แก้ไม่สำเร็จ');
-    expect(statusBar).not.toHaveBeenCalled();
+    expect(statusBar).not.toHaveBeenCalledWith(expect.stringContaining('$(check)'), expect.anything());
     expect(a.pending.has('a.txt')).toBe(false);
   });
 

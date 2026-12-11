@@ -240,4 +240,35 @@ describe('Watcher', () => {
     expect(a.ctx.remote.stat).toHaveBeenCalledTimes(1);
     expect(a.ctx.remote.stat).toHaveBeenCalledWith('a.txt');
   });
+
+  it('aborts remaining tabs in checkAll immediately on retryable connection/timeout error', async () => {
+    const a = makeApp();
+    win.tabGroups = {
+      all: [{ tabs: [{ input: { uri: uriOf('a.txt') } }, { input: { uri: uriOf('b.txt') } }, { input: { uri: uriOf('c.txt') } }] }],
+    };
+    a.ctx.remote.stat.mockRejectedValue(Object.assign(new Error('Timeout (SFTP operation)'), { code: 'ETIMEDOUT' }));
+
+    watcher = new Watcher(() => a, relOf, uriOf);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(a.ctx.remote.stat).toHaveBeenCalledTimes(1);
+    expect(a.ctx.remote.stat).toHaveBeenCalledWith('a.txt');
+  });
+
+  it('continues checking remaining tabs when a single file hits a non-retryable error', async () => {
+    const a = makeApp();
+    win.tabGroups = {
+      all: [{ tabs: [{ input: { uri: uriOf('a.txt') } }, { input: { uri: uriOf('b.txt') } }] }],
+    };
+    a.ctx.remote.stat
+      .mockRejectedValueOnce(new Error('Permission denied'))
+      .mockResolvedValueOnce({ mtime: 100, size: 5 });
+
+    watcher = new Watcher(() => a, relOf, uriOf);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(a.ctx.remote.stat).toHaveBeenCalledTimes(2);
+    expect(a.ctx.remote.stat).toHaveBeenNthCalledWith(1, 'a.txt');
+    expect(a.ctx.remote.stat).toHaveBeenNthCalledWith(2, 'b.txt');
+  });
 });

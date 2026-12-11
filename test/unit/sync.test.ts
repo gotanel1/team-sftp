@@ -197,4 +197,32 @@ describe('findLocalChanged', () => {
 
     expect(await findLocalChanged(root, bases, makeIgnore([]), [])).toEqual([]);
   });
+
+  it('isCancelled หยุด walkRemote และ findLocalChanged ทันทีไม่ไล่โฟลเดอร์ที่เหลือ', async () => {
+    const listed: string[] = [];
+    let cancelled = false;
+    const remote = {
+      list: async (dir: string) => {
+        listed.push(dir);
+        if (dir === '') {
+          return [
+            { rel: 'd1', isDir: true, stat: { mtime: 1, size: 0 } },
+            { rel: 'd2', isDir: true, stat: { mtime: 1, size: 0 } },
+          ];
+        }
+        cancelled = true;
+        return [{ rel: `${dir}/a.php`, isDir: false, stat: { mtime: 1, size: 1 } }];
+      },
+    } as unknown as RemoteFs;
+
+    const map = await walkRemote(remote, makeIgnore([]), '', new Map(), undefined, () => cancelled);
+    expect(listed).toEqual(['', 'd1']);
+    expect(map.size).toBe(0);
+
+    const root = await tempDir('flc-cancel-');
+    const bases = new BaseStore(await tempDir('flc-cancel-bs-'));
+    await writeFile(join(root, 'a.txt'), 'a');
+    await writeFile(join(root, 'b.txt'), 'b');
+    expect(await findLocalChanged(root, bases, makeIgnore([]), ['a.txt', 'b.txt'], () => true)).toEqual([]);
+  });
 });

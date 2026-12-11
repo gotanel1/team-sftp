@@ -4,17 +4,17 @@ import * as path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { CONFIG_FILE, CONFIG_REL, Config, ParsedConfigFile, parseConfigFile } from './config';
 import { ago, sha1 } from './conflict';
 import { hasMarkers, isBinary } from './merge';
-import { ConnectOptions, Remote, RemoteFs, TMP_EXT } from './remote';
+import { ConnectOptions, Remote, RemoteFs } from './remote';
 import { FtpRemote } from './ftpRemote';
 import { BaseStore } from './baseStore';
 import { BackupEntry, BackupStore } from './backupStore';
 import { fetchRemote, forceUpload, tryUpload } from './transfer';
 import { buildPlan, findLocalChanged, makeIgnore, pool, walkLocal, walkRemote } from './sync';
-import { App, DirtyError, confirmProductionUpload, dirtyMessage, downloadFlow, isDirty, readLocal, serial, showDiff, uploadFlow, uploaded, writeLocal } from './ui';
+import { App, DirtyError, confirmProductionUpload, dirtyMessage, downloadFlow, isDirty, readLocal, safeWriteLocalFile, sameUri, serial, showDiff, uploadFlow, uploaded, writeLocal } from './ui';
 import { Watcher } from './watcher';
 import { RemoteTree } from './remoteExplorer';
 
@@ -287,7 +287,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.window.registerTreeDataProvider('teamSftp.remote', tree),
 
     vscode.workspace.onDidSaveTextDocument(doc => {
-      if (doc.uri.toString() === cfgUri.toString()) {
+      if (sameUri(doc.uri, cfgUri)) {
         setActive(true);
         reset();
         tree.refresh();
@@ -376,7 +376,6 @@ export function activate(context: vscode.ExtensionContext) {
           else if (a.ignored(t.rel)) throw new Error(ignoredMessage(t.rel));
           else await downloadFlow(a, t.rel, uriOf(t.rel));
         }
-        tree.refresh();
       });
       const cur = activeRel();
       if (cur) await run(async a => {
@@ -637,12 +636,13 @@ export function activate(context: vscode.ExtensionContext) {
             const gitFiles = await gitChangedFiles(a.root);
             if (token.isCancellationRequested) { scanCancelled = true; return []; }
             const candidateGit = gitFiles?.filter(f => !a.ignored(f));
+            const isCancelled = () => token.isCancellationRequested;
             if (candidateGit && candidateGit.length > 0) {
               sourceLabel = 'Git';
-              return findLocalChanged(a.root, a.ctx.bases, a.ignored, candidateGit);
+              return findLocalChanged(a.root, a.ctx.bases, a.ignored, candidateGit, isCancelled);
             }
             sourceLabel = 'เทียบกับ base';
-            return findLocalChanged(a.root, a.ctx.bases, a.ignored);
+            return findLocalChanged(a.root, a.ctx.bases, a.ignored, undefined, isCancelled);
           },
         );
         if (scanCancelled) return;
@@ -885,6 +885,14 @@ export function activate(context: vscode.ExtensionContext) {
       }),
     ),
 
+    vscode.commands.registerCommand('teamSftp.reconnect', () => {
+      log('RECONNECT requested by user');
+      reset();
+      tree.refresh();
+      void refreshProfileBar();
+      vscode.window.setStatusBarMessage('$(sync) Team SFTP: รีเซ็ตการเชื่อมต่อแล้ว', 3000);
+    }),
+
     { dispose: () => { disposed = true; diffContents.clear(); reset(); } },
   );
 }
@@ -912,16 +920,9 @@ function updateProfileStatus(item: vscode.StatusBarItem, multi: boolean, cfg?: C
 }
 
 async function writeFileAtomic(uri: vscode.Uri, data: Uint8Array, rel: string): Promise<void> {
-  if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel));
-  const tmp = vscode.Uri.file(`${uri.fsPath}.${randomBytes(4).toString('hex')}${TMP_EXT}`);
-  try {
-    await vscode.workspace.fs.writeFile(tmp, data);
-    if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel));
-    await vscode.workspace.fs.rename(tmp, uri, { overwrite: true });
-  } catch (e) {
-    await Promise.resolve(vscode.workspace.fs.delete(tmp)).catch(() => {});
-    throw e;
-  }
+  const checkClean = () => { if (isDirty(uri)) throw new DirtyError(dirtyMessage(rel)); };
+  checkClean();
+  await safeWriteLocalFile(uri, data, checkClean);
 }
 
 async function createApp(
@@ -1164,7 +1165,7 @@ async function uploadMany(a: App, rels: string[], uriOf: UriOf, savingForUpload:
   const ready: string[] = [];
   for (const rel of rels) {
     const uri = uriOf(rel);
-    const doc = vscode.workspace.textDocuments.find(d => d.isDirty && d.uri.toString() === uri.toString());
+    const doc = vscode.workspace.textDocuments.find(d => d.isDirty && sameUri(d.uri, uri));
     if (doc) {
       let saved = false;
       savingForUpload.add(rel);
@@ -1226,7 +1227,7 @@ async function syncFolder(a: App, uriOf: UriOf) {
   const onError = (dir: string, err: unknown) => walkErrors.push(`${dir}: ${(err as any)?.message ?? err}`);
   let scanCancelled = false;
   const plan = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังเทียบไฟล์…' }, async (_p, token) => {
-    const res = await buildPlan(a.ctx, a.root, a.ignored, onError);
+    const res = await buildPlan(a.ctx, a.root, a.ignored, onError, () => token.isCancellationRequested);
     if (token.isCancellationRequested) scanCancelled = true;
     return res;
   });
@@ -1296,7 +1297,7 @@ async function downloadFolder(a: App, uriOf: UriOf, dir = '') {
   const onError = (d: string, err: unknown) => walkErrors.push(`${d}: ${(err as any)?.message ?? err}`);
   let scanCancelled = false;
   const map = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังอ่านรายการไฟล์…' }, async (_p, token) => {
-    const res = await walkRemote(a.ctx.remote, a.ignored, dir, new Map(), onError);
+    const res = await walkRemote(a.ctx.remote, a.ignored, dir, new Map(), onError, () => token.isCancellationRequested);
     if (token.isCancellationRequested) scanCancelled = true;
     return res;
   });

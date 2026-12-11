@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { FtpRemote } from '../../src/ftpRemote';
+import { REMOTE_TIMEOUTS } from '../../src/remote';
 
 const opts = { host: 'h', port: 21, username: 'u', password: 'p', secure: false };
 const err = (message: string, code?: string | number) => Object.assign(new Error(message), { code });
@@ -455,5 +456,118 @@ describe('FtpRemote: FTPS', () => {
     const { r, clients } = setup();
     await r.stat('a');
     expect(clients[0].useTLS).not.toHaveBeenCalled();
+  });
+});
+
+describe('FtpRemote: stability (timeouts, stale reconnect, truncated download)', () => {
+  it('useTLS ค้างไม่ตอบ → connect watchdog ตัดและต่อใหม่ได้ ไม่ค้างถาวร', async () => {
+    const origConnect = REMOTE_TIMEOUTS.connectMs;
+    REMOTE_TIMEOUTS.connectMs = 150;
+    try {
+      const { r, clients } = setup(
+        {},
+        (c, i) => { if (i === 0) c.useTLS = vi.fn(() => new Promise(() => {})); },
+        { secure: true, certVerifier: () => true },
+      );
+      expect(await r.stat('a')).toEqual({ mtime: 5000, size: 3 });
+      expect(clients).toHaveLength(2);
+      expect(clients[0].close).toHaveBeenCalled();
+    } finally {
+      REMOTE_TIMEOUTS.connectMs = origConnect;
+    }
+  });
+
+  it('downloadTo ค้างไม่ตอบ → transfer watchdog ตัดแล้วต่อใหม่สำเร็จ', async () => {
+    const origTransfer = REMOTE_TIMEOUTS.transferMs;
+    REMOTE_TIMEOUTS.transferMs = 150;
+    try {
+      let calls = 0;
+      const { r, clients } = setup({
+        downloadTo: async (w: NodeJS.WritableStream) => {
+          if (calls++ === 0) return new Promise(() => {});
+          w.write(Buffer.from('abc'));
+        },
+      });
+      expect((await r.get('a')).toString()).toBe('abc');
+      expect(clients).toHaveLength(2);
+      expect(clients[0].close).toHaveBeenCalled();
+    } finally {
+      REMOTE_TIMEOUTS.transferMs = origTransfer;
+    }
+  });
+
+  it('get ได้ 0 ไบต์ทั้งที่ SIZE > 0 (data connection ขาด) → retry บน connection ใหม่แล้วได้ไฟล์ครบ', async () => {
+    let calls = 0;
+    const { r, clients } = setup({
+      size: async () => 5,
+      downloadTo: async (w: NodeJS.WritableStream) => {
+        if (calls++ === 0) return; // ส่ง 0 ไบต์
+        w.write(Buffer.from('hello'));
+      },
+    });
+    expect((await r.get('a')).toString()).toBe('hello');
+    expect(clients).toHaveLength(2);
+  });
+
+  it('connection เดิมที่เปิดค้างไว้เจอ 421/FIN → ต่อใหม่ทันทีโดยไม่ต้องรอ sleep', async () => {
+    let calls = 0;
+    const { r, clients, sleep } = setup({
+      size: async () => {
+        if (++calls === 2) throw reply(421, 'Idle timeout');
+        return 3;
+      },
+    });
+    await r.stat('a');
+    expect(await r.stat('b')).toEqual({ mtime: 5000, size: 3 });
+    expect(clients).toHaveLength(2);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [425, 'Unable to build data connection: TLS session of data connection not resumed'],
+    [426, 'Failure writing network stream'],
+  ])('FTP %i → ปิด connection เดิมแล้วต่อใหม่สำเร็จ', async (code, msg) => {
+    let calls = 0;
+    const { r, clients } = setup({
+      downloadTo: async (w: NodeJS.WritableStream) => {
+        if (calls++ === 0) throw reply(code, msg);
+        w.write(Buffer.from('ok'));
+      },
+    });
+    expect((await r.get('a')).toString()).toBe('ok');
+    expect(clients).toHaveLength(2);
+    expect(clients[0].close).toHaveBeenCalled();
+  });
+
+  it('FTPS data socket TLS handshake ค้าง → ตัดด้วย connectMs timer (ไม่รอจนครบ transferMs)', async () => {
+    const origConnect = REMOTE_TIMEOUTS.connectMs;
+    const origTransfer = REMOTE_TIMEOUTS.transferMs;
+    REMOTE_TIMEOUTS.connectMs = 150;
+    REMOTE_TIMEOUTS.transferMs = 5_000;
+    try {
+      let attempt = 0;
+      const { r, clients } = setup({}, c => {
+        c.downloadTo = vi.fn(async (w: any) => {
+          await c.prepareTransfer(c.ftp);
+          const sock = c.ftp.dataSocket;
+          if (attempt++ === 0) {
+            // จำลอง data socket ไม่ยิง secureConnect เลย รอจน timer เรียก sock.destroy(err)
+            await new Promise<void>((_, reject) => {
+              const origDestroy = sock.destroy.bind(sock);
+              sock.destroy = (e: Error) => { origDestroy(e); reject(e); };
+            });
+          } else {
+            sock.emit('secureConnect');
+            w.write(Buffer.from('ok'));
+          }
+        });
+      }, { secure: true, certVerifier: () => true });
+      expect((await r.get('a')).toString()).toBe('ok');
+      expect(clients).toHaveLength(2);
+      expect(clients[0].close).toHaveBeenCalled();
+    } finally {
+      REMOTE_TIMEOUTS.connectMs = origConnect;
+      REMOTE_TIMEOUTS.transferMs = origTransfer;
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { Remote } from '../../src/remote';
+import { REMOTE_TIMEOUTS, Remote } from '../../src/remote';
 
 const opts = { host: 'h', port: 22, username: 'u' };
 const err = (message: string, code?: string | number) => Object.assign(new Error(message), { code });
@@ -372,5 +372,65 @@ describe('Remote.list', () => {
     const e = (name: string, type = '-') => ({ name, type, size: 1, modifyTime: 0 });
     const { r } = setup({ list: async () => [e(''), e('.', 'd'), e('..', 'd'), e('a/b'), e('a\\b'), e('ok.txt'), e('d', 'd'), e('ln', 'l')] });
     expect((await r.list('x')).map(x => x.rel)).toEqual(['x/ok.txt', 'x/d']);
+  });
+});
+
+describe('Remote: stability (keepalive, timeout watchdog, stale reconnect)', () => {
+  it('ส่ง keepaliveInterval และ keepaliveCountMax ตอน connect', async () => {
+    const { r, clients } = setup({ stat: async () => ({ isFile: true, modifyTime: 1000, size: 1 }) });
+    await r.stat('a');
+    expect(clients[0].connect).toHaveBeenCalledWith(expect.objectContaining({ keepaliveInterval: 15_000, keepaliveCountMax: 3 }));
+  });
+
+  it('คำสั่งค้างไม่ตอบ (hang) → watchdog ตัด socket ที่ค้างแล้วต่อใหม่สำเร็จ ไม่หมุนค้างถาวร', async () => {
+    const origOp = REMOTE_TIMEOUTS.opMs;
+    REMOTE_TIMEOUTS.opMs = 40;
+    try {
+      let calls = 0;
+      const destroySpy = vi.fn();
+      const { r, clients } = setup(
+        {
+          stat: async () => {
+            if (calls++ === 0) return new Promise(() => {}); // ค้างตลอดกาล
+            return { isFile: true, modifyTime: 2000, size: 5 };
+          },
+        },
+        (c, i) => { if (i === 0) c.client = { destroy: destroySpy }; },
+      );
+      expect(await r.stat('a')).toEqual({ mtime: 2000, size: 5 });
+      expect(destroySpy).toHaveBeenCalled();
+      expect(clients).toHaveLength(2);
+    } finally {
+      REMOTE_TIMEOUTS.opMs = origOp;
+    }
+  });
+
+  it('connection เดิมที่เปิดค้างไว้หลุดระหว่างงานใหม่ → ต่อใหม่ทันทีโดยไม่ต้องรอ sleep', async () => {
+    let calls = 0;
+    const { r, clients, sleep } = setup({
+      stat: async () => {
+        if (++calls === 2) throw err('read ECONNRESET', 'ECONNRESET');
+        return { isFile: true, modifyTime: 1000, size: 1 };
+      },
+    });
+    expect(await r.stat('first')).toEqual({ mtime: 1000, size: 1 });
+    expect(await r.stat('second')).toEqual({ mtime: 1000, size: 1 });
+    expect(clients).toHaveLength(2);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('ปล่อย connection ว่างเกิน idleReconnectMs → ปิดของเก่าแล้วต่อใหม่ก่อนส่งคำสั่ง', async () => {
+    const origIdle = REMOTE_TIMEOUTS.idleReconnectMs;
+    REMOTE_TIMEOUTS.idleReconnectMs = 10;
+    try {
+      const { r, clients } = setup({ stat: async () => ({ isFile: true, modifyTime: 1000, size: 1 }) });
+      await r.stat('a');
+      await new Promise(res => setTimeout(res, 25));
+      await r.stat('b');
+      expect(clients).toHaveLength(2);
+      expect(clients[0].end).toHaveBeenCalled();
+    } finally {
+      REMOTE_TIMEOUTS.idleReconnectMs = origIdle;
+    }
   });
 });
