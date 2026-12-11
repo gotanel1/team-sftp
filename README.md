@@ -136,6 +136,7 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 | Team SFTP: Show Output Log | Open the **Team SFTP** Output Channel with timestamped transfer logs |
 | Team SFTP: Copy Remote Path | Copy the full remote path of an item in the Remote Explorer (or active file) to the clipboard |
 | Team SFTP: Test Connection | Verify server connectivity, measure latency, and log connection diagnostics |
+| Team SFTP: Reconnect | Force-close the current SFTP/FTP connection and reconnect cleanly on the next action |
 | Team SFTP: Search Remote Files | Search file names on the server and open the one you pick (also the 🔍 button in the Remote Explorer) |
 | Team SFTP: Search in Folder | Search remote file names inside a specific folder (right-click a folder in Explorer or Remote Explorer, or enter a folder path) |
 | Team SFTP: Sync Folder | Two-way sync of the whole project |

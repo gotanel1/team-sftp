@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.2
+
+- **Fixed (Windows): local file disappearing on Download / Restore.** Replaced `vscode.workspace.fs.rename(..., { overwrite: true })` (which unlinks the target file before renaming on Windows) with native `fs.rename` + retry on transient `EPERM`/`EBUSY`/`EACCES` locks and safe in-place write fallback, ensuring the local file is never deleted if a lock occurs. Added the same Windows lock retry to `BaseStore` and `BackupStore`, and added a truncated 0-byte download guard in `FtpRemote.get` and `fetchRemote`.
+- **Fixed: uploads and downloads spinning indefinitely on high-latency / NAT-dropped connections.**
+  - Added SSH keepalive (`15s × 3`), hard watchdog timeouts across SFTP and FTP/FTPS (covering `connect`, FTPS `useTLS`, FTPS data-socket TLS handshakes, operations, and transfers), proactive 90-second idle reconnect, and instant 0ms reconnect when a reused connection drops.
+  - Added FTP codes `425` (data connection / TLS session resumption expired) and `426` (aborted transfer) to retryable connection errors so stale FTPS sessions automatically drop and reconnect cleanly.
+- **Fixed: background scans & watcher blocking transfers.**
+  - `Watcher` now stops its polling cycle immediately on the first connection/timeout error instead of probing every remaining open tab and blocking Upload/Download behind timeouts.
+  - Clicking **Cancel** during `Sync Folder`, `Download Folder`, or `Upload Changed Files` now aborts `walkRemote`, `walkLocal`, `buildPlan`, and `findLocalChanged` immediately instead of continuing in the background.
+  - Removed unnecessary Remote Explorer `tree.refresh()` after single-file/folder downloads.
+- **Improved UX & Windows reliability.** Added status bar progress spinners for single-file uploads/downloads and completion feedback on download, added **Team SFTP: Reconnect** to force-reset connections anytime, and made `isDirty` / config-save URI matching case-insensitive on Windows.
+
 ## 0.4.0
 
 - **Separate config file (`.vscode/team-sftp.json`) with full JSONC template.** Team SFTP now uses `.vscode/team-sftp.json` exclusively instead of `.vscode/sftp.json`, so it can coexist cleanly with other SFTP extensions without collisions. `.vscode/team-sftp.json` supports JSONC (`//`, `/* */` comments, trailing commas), is automatically opened in VS Code's `jsonc` mode, and **Team SFTP: Config** generates a complete starter template listing all supported options and a commented multi-profile example.
