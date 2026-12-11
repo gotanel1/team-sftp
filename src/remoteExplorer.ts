@@ -27,6 +27,7 @@ export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry>, vscode.
       posix.basename(e.rel),
       e.isDir ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None,
     );
+    item.contextValue = e.isDir ? 'dir' : 'file';
     item.resourceUri = vscode.Uri.from({ scheme: 'team-sftp', path: `/${e.rel}` }); // ให้ได้ไอคอนตามชนิดไฟล์
     if (!e.isDir) item.command = { command: 'teamSftp.openRemote', title: 'เปิด', arguments: [e.rel] };
     return item;
@@ -35,7 +36,7 @@ export class RemoteTree implements vscode.TreeDataProvider<RemoteEntry>, vscode.
   async getChildren(e?: RemoteEntry): Promise<RemoteEntry[]> {
     if (!(await this.isActive())) return [];
     const items = await this.run(async a =>
-      (await a.ctx.remote.list(e?.rel ?? ''))
+      (await a.ctx.remote.list(e?.rel ?? '', { needStat: false }))
         .filter(x => !a.ignored(x.rel))
         .sort((x, y) => Number(y.isDir) - Number(x.isDir) || x.rel.localeCompare(y.rel)),
     );

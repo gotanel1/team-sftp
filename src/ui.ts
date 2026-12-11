@@ -8,6 +8,13 @@ import { hasMarkers, isBinary, merge3 } from './merge';
 import { TMP_EXT } from './remote';
 import { ConflictResult, Ctx, Fetched, fetchRemote, forceUpload, saveLocal, tryUpload } from './transfer';
 
+export interface BackupSink {
+  save(rel: string, content: Buffer, info: { reason: 'overwrite' | 'upload' | 'download'; user?: string; time?: number }): Promise<unknown>;
+  list(rel: string): Promise<{ id: string; rel: string; time: number; size: number; hash: string; reason: 'overwrite' | 'upload' | 'download'; user?: string }[]>;
+  read(rel: string, id: string): Promise<Buffer | undefined>;
+  listFiles(): Promise<{ rel: string; latest: { id: string; rel: string; time: number; size: number; hash: string; reason: 'overwrite' | 'upload' | 'download'; user?: string }; count: number }[]>;
+}
+
 export interface App {
   cfg: Config;
   ctx: Ctx;
@@ -21,6 +28,8 @@ export interface App {
   refreshStatus(): void;
   diffUri?: (rel: string, content: Buffer) => vscode.Uri;
   prompting?: Set<string>;
+  backups?: BackupSink;
+  log?: (line: string) => void;
 }
 
 const fallbackPrompting = new WeakMap<App, Set<string>>();
@@ -92,7 +101,31 @@ function hasMarkerError(rel: string, local: Buffer): boolean {
   return true;
 }
 
-export async function uploadFlow(a: App, rel: string, uri: vscode.Uri, interactive: boolean): Promise<void> {
+/** ยืนยันก่อนอัปโหลดเมื่อโปรไฟล์เปิด confirmUpload (เช่น Production) */
+export async function confirmProductionUpload(a: App, label: string): Promise<boolean> {
+  if (!a.cfg?.confirmUpload) return true;
+  const ok = await vscode.window.showWarningMessage(
+    `ยืนยันอัปโหลด ${label} ไปยัง ${a.cfg.profile ? `[${a.cfg.profile}] ` : ''}${a.cfg.host}?`,
+    { modal: true, detail: 'โปรไฟล์นี้เปิด confirmUpload เพื่อป้องกันการอัปโหลดผิดเซิร์ฟเวอร์' },
+    'อัปโหลด',
+  );
+  return ok === 'อัปโหลด';
+}
+
+export async function uploadFlow(a: App, rel: string, uri: vscode.Uri, interactive: boolean, skipConfirm = false): Promise<void> {
+  if (a.cfg?.confirmUpload && !skipConfirm) {
+    if (!interactive && a.pending.has(rel)) return; // กดยกเลิกไว้ ไม่ถามซ้ำตอน save
+    const preLocal = Buffer.from(await vscode.workspace.fs.readFile(uri));
+    if (hasMarkerError(rel, preLocal)) {
+      a.unsent.add(rel);
+      a.refreshStatus();
+      return;
+    }
+    if (!(await confirmProductionUpload(a, rel))) {
+      a.log?.(`UPLOAD CANCELLED ${rel} (confirmUpload)`);
+      return;
+    }
+  }
   const conflict = await serial(rel, async () => {
     const local = Buffer.from(await vscode.workspace.fs.readFile(uri));
     if (hasMarkerError(rel, local)) {
@@ -101,17 +134,29 @@ export async function uploadFlow(a: App, rel: string, uri: vscode.Uri, interacti
       return undefined;
     }
     if (!interactive && a.pending.has(rel)) return undefined; // กดยกเลิกไว้ ไม่ถามซ้ำตอน save
+    let prevBase: Buffer | undefined;
+    if (a.backups) {
+      try { prevBase = await a.ctx.bases.content(rel); } catch { prevBase = undefined; }
+    }
+    const t0 = Date.now();
     const r = await tryUpload(a.ctx, rel, local).catch(e => {
+      a.log?.(`UPLOAD FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
       a.unsent.add(rel);
       a.refreshStatus();
       throw e;
     });
+    const ms = Date.now() - t0;
     if (r.kind === 'uploaded') {
+      if (prevBase && sha1(prevBase) !== sha1(local)) {
+        try { await a.backups?.save(rel, prevBase, { reason: 'upload' }); } catch { /* best-effort */ }
+      }
+      a.log?.(`UPLOAD OK ${rel} (${ms}ms)${r.metaFailed ? ' [meta failed]' : ''}`);
       uploaded(a, rel);
       if (r.metaFailed) vscode.window.showWarningMessage(`อัปโหลด ${rel} แล้ว แต่บันทึกชื่อผู้แก้ไม่สำเร็จ`);
       else vscode.window.setStatusBarMessage(`$(check) อัปโหลด ${rel}`, 3000);
       return undefined;
     }
+    a.log?.(`CONFLICT ${rel} (${r.decision.reason}${r.decision.user ? ` by ${r.decision.user}` : ''})`);
     // ใส่ pending ก่อนปล่อย lock และก่อนถาม: แจ้งเตือนที่หายไปเองยังเหลือ ⚠ ใน status bar ทางที่จัดการสำเร็จจะเอาออกเอง
     a.pending.add(rel);
     a.refreshStatus();
@@ -167,7 +212,16 @@ async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buff
           if (isDirty(uri)) return { kind: 'dirty' as const };
           const now = Buffer.from(await vscode.workspace.fs.readFile(uri)); // อ่านใหม่: ระหว่างรอกดปุ่มอาจ save เพิ่มไปแล้ว
           if (hasMarkerError(rel, now)) return { kind: 'markers' as const };
-          const up = await forceUpload(a.ctx, rel, now);
+          if (theirs && a.backups) {
+            try { await a.backups.save(rel, theirs, { reason: 'overwrite', user: d.user }); } catch { /* best-effort */ }
+          }
+          const t0 = Date.now();
+          const up = await forceUpload(a.ctx, rel, now).catch(e => {
+            a.log?.(`OVERWRITE FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
+            throw e;
+          });
+          const ms = Date.now() - t0;
+          a.log?.(`OVERWRITE OK ${rel} (${ms}ms)${up.kind === 'uploaded' && up.metaFailed ? ' [meta failed]' : ''}`);
           uploaded(a, rel);
           return up;
         });
@@ -200,6 +254,7 @@ async function mergeFlow(a: App, rel: string, uri: vscode.Uri, theirs: Buffer, r
   a.pending.delete(rel);
   if (m.conflict) a.unsent.add(rel); // ยังมี conflict marker บนดิสก์: ห้ามแสดงสถานะสีเขียว แต่ให้ save หลังแก้เสร็จอัปโหลดได้
   a.refreshStatus();
+  a.log?.(`MERGE ${rel} (${m.conflict ? 'markers' : 'clean'})`);
   return m.conflict;
 }
 
@@ -217,19 +272,26 @@ export async function showDiff(a: App, rel: string, uri: vscode.Uri, theirs: Buf
 }
 
 export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promise<void> {
-  const step = await serial(rel, async (): Promise<{ kind: 'done' } | { kind: 'dirty' } | { kind: 'confirm'; remote: Fetched }> => {
+  const step = await serial(rel, async (): Promise<{ kind: 'done' } | { kind: 'dirty' } | { kind: 'confirm'; remote: Fetched; fetchMs: number }> => {
     if (isDirty(uri)) return { kind: 'dirty' };
-    const remote = await fetchRemote(a.ctx, rel);
-    const local = await readLocal(uri);
-    const hash = local && sha1(local);
-    // save แล้วแต่ยังไม่ได้อัปโหลด (หรือไม่มี base และต่างจากเซิร์ฟเวอร์): ดาวน์โหลดทับจะทำงานหาย
-    if (hash && hash !== (await a.ctx.bases.get(rel))?.hash && hash !== sha1(remote.data)) {
-      return { kind: 'confirm', remote };
+    const t0 = Date.now();
+    try {
+      const remote = await fetchRemote(a.ctx, rel);
+      const local = await readLocal(uri);
+      const hash = local && sha1(local);
+      // save แล้วแต่ยังไม่ได้อัปโหลด (หรือไม่มี base และต่างจากเซิร์ฟเวอร์): ดาวน์โหลดทับจะทำงานหาย
+      if (hash && hash !== (await a.ctx.bases.get(rel))?.hash && hash !== sha1(remote.data)) {
+        return { kind: 'confirm', remote, fetchMs: Date.now() - t0 };
+      }
+      await writeLocal(a, rel, uri, remote.data, remote);
+      a.pending.delete(rel);
+      a.refreshStatus();
+      a.log?.(`DOWNLOAD OK ${rel} (${Date.now() - t0}ms)`);
+      return { kind: 'done' };
+    } catch (e: any) {
+      a.log?.(`DOWNLOAD FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
+      throw e;
     }
-    await writeLocal(a, rel, uri, remote.data, remote);
-    a.pending.delete(rel);
-    a.refreshStatus();
-    return { kind: 'done' };
   });
   if (step.kind === 'dirty') {
     vscode.window.showWarningMessage(dirtyMessage(rel));
@@ -242,10 +304,17 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
 
   const dirty = await serial(rel, async () => {
     if (isDirty(uri)) return true;
-    await writeLocal(a, rel, uri, step.remote.data, step.remote);
-    a.pending.delete(rel);
-    a.refreshStatus();
-    return false;
+    const t1 = Date.now();
+    try {
+      await writeLocal(a, rel, uri, step.remote.data, step.remote);
+      a.pending.delete(rel);
+      a.refreshStatus();
+      a.log?.(`DOWNLOAD OK ${rel} (${step.fetchMs + (Date.now() - t1)}ms)`);
+      return false;
+    } catch (e: any) {
+      a.log?.(`DOWNLOAD FAIL ${rel} (${step.fetchMs + (Date.now() - t1)}ms): ${e?.message ?? e}`);
+      throw e;
+    }
   });
   if (dirty) vscode.window.showWarningMessage(dirtyMessage(rel));
 }

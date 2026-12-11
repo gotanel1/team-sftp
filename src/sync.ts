@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { Minimatch } from 'minimatch';
+import type { BaseStore } from './baseStore';
 import { Base, FileStat, Meta, isRemoteChanged, sha1 } from './conflict';
 import { META_DIR } from './meta';
 import { TMP_EXT, type RemoteEntry, type RemoteFs } from './remote';
@@ -95,4 +96,35 @@ export async function buildPlan(
     plan[classify({ rel, local, remote: remotes.get(rel), base: await ctx.bases.get(rel) })].push(rel);
   }
   return plan;
+}
+
+export interface LocalChange {
+  rel: string;
+  kind: 'modified' | 'new';
+}
+
+export async function findLocalChanged(
+  root: string,
+  bases: Pick<BaseStore, 'get'>,
+  ignored: (rel: string) => boolean,
+  onlyRels?: string[],
+): Promise<LocalChange[]> {
+  const rels = onlyRels !== undefined
+    ? [...new Set(onlyRels)].filter(rel => rel && !ignored(rel))
+    : await walkLocal(root, ignored);
+  const out: LocalChange[] = [];
+  for (const rel of rels) {
+    let data: Buffer;
+    try {
+      data = await readFile(join(root, rel));
+    } catch (e: any) {
+      if (e?.code === 'ENOENT' || e?.code === 'EISDIR') continue;
+      throw e;
+    }
+    const localHash = sha1(data);
+    const base = await bases.get(rel);
+    if (!base) out.push({ rel, kind: 'new' });
+    else if (base.hash !== localHash) out.push({ rel, kind: 'modified' });
+  }
+  return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }

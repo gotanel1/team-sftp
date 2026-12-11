@@ -42,7 +42,12 @@ export const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 } a
 export class TreeItem {
   resourceUri?: Uri;
   command?: unknown;
+  contextValue?: string;
   constructor(public label: string, public collapsibleState: number = TreeItemCollapsibleState.None) {}
+}
+
+export class ThemeColor {
+  constructor(public readonly id: string) {}
 }
 
 export const StatusBarAlignment = { Left: 1, Right: 2 } as const;
@@ -103,14 +108,25 @@ export const window = {
   showQuickPick: async (..._a: unknown[]): Promise<unknown> => undefined,
   showTextDocument: async (..._a: unknown[]): Promise<unknown> => undefined,
   setStatusBarMessage: () => ({ dispose() {} }),
-  createStatusBarItem: () => ({
+  createStatusBarItem: (_alignment?: number, _priority?: number) => ({
     text: '',
     tooltip: undefined as string | undefined,
     command: undefined as string | undefined,
+    backgroundColor: undefined as ThemeColor | undefined,
     visible: false,
     show() { this.visible = true; },
     hide() { this.visible = false; },
     dispose() { this.visible = false; },
+  }),
+  createOutputChannel: (name: string) => ({
+    name,
+    lines: [] as string[],
+    append(v: string) { this.lines.push(v); },
+    appendLine(v: string) { this.lines.push(v); },
+    clear() { this.lines.length = 0; },
+    show(_preserveFocus?: boolean) {},
+    hide() {},
+    dispose() {},
   }),
   createQuickPick: () => {
     const accept = new EventEmitter<void>();
@@ -143,4 +159,12 @@ export const window = {
 export const commands = {
   registerCommand: (_id: string, _cb: (...args: any[]) => unknown) => ({ dispose() {} }),
   executeCommand: async (..._args: unknown[]): Promise<unknown> => undefined,
+};
+
+export const env = {
+  clipboard: {
+    _text: '',
+    readText: async () => env.clipboard._text,
+    writeText: async (value: string) => { env.clipboard._text = value; },
+  },
 };

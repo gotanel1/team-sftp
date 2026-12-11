@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { sha1 } from '../../src/conflict';
 import * as transfer from '../../src/transfer';
-import { App, DirtyError, busy, downloadFlow, showDiff, uploadFlow, writeLocal } from '../../src/ui';
+import { App, BackupSink, DirtyError, busy, confirmProductionUpload, downloadFlow, showDiff, uploadFlow, writeLocal } from '../../src/ui';
 
 vi.mock('vscode', async orig => {
   const m = await orig<typeof vscode>();
@@ -459,5 +459,318 @@ describe('showDiff', () => {
     expect(rightUri).toBe(uri);
     expect(title).toBe('sub/a.txt (เซิร์ฟเวอร์ ↔ ของคุณ)');
     expect(await readFile((leftUri as vscode.Uri).fsPath, 'utf8')).toBe('remote\n');
+  });
+});
+
+function makeCfg(extra: Record<string, unknown> = {}): App['cfg'] {
+  return {
+    protocol: 'sftp',
+    secure: true,
+    host: 'prod.example.com',
+    port: 22,
+    username: 'deploy',
+    remotePath: '/var/www',
+    uploadOnSave: true,
+    ignore: [],
+    ...extra,
+  } as App['cfg'];
+}
+
+function makeBackups(): BackupSink & { save: ReturnType<typeof vi.fn> } {
+  return {
+    save: vi.fn(async () => ({})),
+    list: vi.fn(async () => []),
+    read: vi.fn(async () => undefined),
+    listFiles: vi.fn(async () => []),
+  };
+}
+
+describe('confirmProductionUpload & confirmUpload guard', () => {
+  it('returns true immediately without prompting when confirmUpload is not enabled', async () => {
+    const a = makeApp({ cfg: makeCfg({ confirmUpload: false }) });
+    const warn = vi.spyOn(win, 'showWarningMessage');
+    expect(await confirmProductionUpload(a, 'a.txt')).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+
+    const aNoCfg = makeApp();
+    expect(await confirmProductionUpload(aNoCfg, 'a.txt')).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('shows modal with [profile] host when profile is set, and plain host when omitted', async () => {
+    const warn = vi.spyOn(win, 'showWarningMessage').mockResolvedValue('อัปโหลด');
+    const aWithProfile = makeApp({ cfg: makeCfg({ profile: 'production', confirmUpload: true }) });
+    expect(await confirmProductionUpload(aWithProfile, '3 ไฟล์')).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      'ยืนยันอัปโหลด 3 ไฟล์ ไปยัง [production] prod.example.com?',
+      { modal: true, detail: 'โปรไฟล์นี้เปิด confirmUpload เพื่อป้องกันการอัปโหลดผิดเซิร์ฟเวอร์' },
+      'อัปโหลด',
+    );
+
+    warn.mockResolvedValueOnce(undefined);
+    const aNoProfile = makeApp({ cfg: makeCfg({ confirmUpload: true }) });
+    expect(await confirmProductionUpload(aNoProfile, 'a.txt')).toBe(false);
+    expect(warn).toHaveBeenLastCalledWith(
+      'ยืนยันอัปโหลด a.txt ไปยัง prod.example.com?',
+      { modal: true, detail: 'โปรไฟล์นี้เปิด confirmUpload เพื่อป้องกันการอัปโหลดผิดเซิร์ฟเวอร์' },
+      'อัปโหลด',
+    );
+  });
+
+  it('prompts outside serial lock, cancels cleanly without calling tryUpload or adding to unsent', async () => {
+    const logs: string[] = [];
+    const a = makeApp({ cfg: makeCfg({ profile: 'prod', confirmUpload: true }), log: l => logs.push(l) });
+    let busyAtModal: boolean | undefined;
+    vi.spyOn(win, 'showWarningMessage').mockImplementationOnce(async () => {
+      busyAtModal = busy('a.txt');
+      return undefined;
+    });
+
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(busyAtModal).toBe(false);
+    expect(busy('a.txt')).toBe(false);
+    expect(transfer.tryUpload).not.toHaveBeenCalled();
+    expect(a.unsent.has('a.txt')).toBe(false);
+    expect(logs).toContain('UPLOAD CANCELLED a.txt (confirmUpload)');
+  });
+
+  it('uploads when confirmed and bypasses modal when skipConfirm is true', async () => {
+    const a = makeApp({ cfg: makeCfg({ profile: 'prod', confirmUpload: true }) });
+    const warn = vi.spyOn(win, 'showWarningMessage').mockResolvedValue('อัปโหลด');
+    vi.mocked(transfer.tryUpload).mockResolvedValue({ kind: 'uploaded' });
+
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(transfer.tryUpload).toHaveBeenCalledTimes(1);
+
+    // skipConfirm = true bypasses modal completely
+    warn.mockClear();
+    await uploadFlow(a, 'a.txt', uri, true, true);
+    expect(warn).not.toHaveBeenCalled();
+    expect(transfer.tryUpload).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks pending (!interactive) and conflict markers before showing confirmUpload modal', async () => {
+    const a = makeApp({ cfg: makeCfg({ profile: 'prod', confirmUpload: true }) });
+    const warn = vi.spyOn(win, 'showWarningMessage');
+    const err = vi.spyOn(win, 'showErrorMessage');
+
+    // Non-interactive save on already-pending file skips without prompting
+    a.pending.add('a.txt');
+    await uploadFlow(a, 'a.txt', uri, false);
+    expect(warn).not.toHaveBeenCalled();
+    expect(transfer.tryUpload).not.toHaveBeenCalled();
+
+    // File with conflict markers errors & adds to unsent without prompting confirmUpload
+    a.pending.delete('a.txt');
+    await writeFile(file, '<<<<<<< ของคุณ\nA\n=======\nB\n>>>>>>> bob\n');
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(warn).not.toHaveBeenCalled();
+    expect(err).toHaveBeenCalledWith(expect.stringContaining('conflict marker'));
+    expect(a.unsent.has('a.txt')).toBe(true);
+    expect(transfer.tryUpload).not.toHaveBeenCalled();
+  });
+
+  it('clean merge re-upload still prompts confirmUpload when enabled', async () => {
+    const logs: string[] = [];
+    const a = makeApp({ cfg: makeCfg({ profile: 'prod', confirmUpload: true }), log: l => logs.push(l) });
+    await writeFile(file, 'A\nb\nc');
+    a.ctx.bases.content.mockResolvedValue(Buffer.from('a\nb\nc'));
+    vi.mocked(transfer.tryUpload)
+      .mockResolvedValueOnce({ kind: 'conflict', decision: { kind: 'conflict', reason: 'changed', user: 'bob' }, remoteStat: stat, remoteContent: Buffer.from('a\nb\nC') })
+      .mockResolvedValueOnce({ kind: 'uploaded' });
+    const warn = vi.spyOn(win, 'showWarningMessage')
+      .mockResolvedValueOnce('อัปโหลด') // initial confirmUpload
+      .mockResolvedValueOnce('Merge') // conflict choice
+      .mockResolvedValueOnce(undefined); // cancel post-merge confirmUpload
+
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect(await readFile(file, 'utf8')).toBe('A\nb\nC');
+    expect(transfer.tryUpload).toHaveBeenCalledTimes(1); // did not re-upload when post-merge confirm was cancelled
+    expect(logs).toContain('MERGE a.txt (clean)');
+    expect(logs).toContain('UPLOAD CANCELLED a.txt (confirmUpload)');
+  });
+});
+
+describe('auto-backup (a.backups)', () => {
+  it('saves prevBase on normal upload when content differs', async () => {
+    const backups = makeBackups();
+    const a = makeApp({ backups });
+    a.ctx.bases.content.mockResolvedValue(Buffer.from('previous-server\n'));
+    vi.mocked(transfer.tryUpload).mockResolvedValue({ kind: 'uploaded' });
+
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(backups.save).toHaveBeenCalledOnce();
+    expect(backups.save).toHaveBeenCalledWith('a.txt', Buffer.from('previous-server\n'), { reason: 'upload' });
+  });
+
+  it('skips backup on normal upload when prevBase is identical to local or missing', async () => {
+    const backups = makeBackups();
+    const a = makeApp({ backups });
+    a.ctx.bases.content.mockResolvedValue(Buffer.from('local\n'));
+    vi.mocked(transfer.tryUpload).mockResolvedValue({ kind: 'uploaded' });
+
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(backups.save).not.toHaveBeenCalled();
+
+    a.ctx.bases.content.mockResolvedValue(undefined);
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(backups.save).not.toHaveBeenCalled();
+  });
+
+  it('ignores backup errors so upload still succeeds', async () => {
+    const backups = makeBackups();
+    backups.save.mockRejectedValue(new Error('disk full'));
+    const a = makeApp({ backups });
+    a.ctx.bases.content.mockResolvedValue(Buffer.from('old\n'));
+    vi.mocked(transfer.tryUpload).mockResolvedValue({ kind: 'uploaded' });
+
+    await expect(uploadFlow(a, 'a.txt', uri, true)).resolves.toBeUndefined();
+    expect(backups.save).toHaveBeenCalledOnce();
+    expect(a.unsent.has('a.txt')).toBe(false);
+  });
+
+  it('saves theirs with reason overwrite and user BEFORE forceUpload, and ignores backup errors', async () => {
+    const order: string[] = [];
+    const backups = makeBackups();
+    backups.save.mockImplementation(async () => {
+      order.push('backup');
+      throw new Error('backup failed');
+    });
+    const a = makeApp({ backups });
+    conflict();
+    vi.mocked(transfer.forceUpload).mockImplementation(async () => {
+      order.push('forceUpload');
+      return { kind: 'uploaded' };
+    });
+    vi.spyOn(win, 'showWarningMessage')
+      .mockResolvedValueOnce('เขียนทับ')
+      .mockResolvedValueOnce('เขียนทับ');
+
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(order).toEqual(['backup', 'forceUpload']);
+    expect(backups.save).toHaveBeenCalledWith('a.txt', Buffer.from('theirs\n'), { reason: 'overwrite', user: 'bob' });
+    expect(a.pending.has('a.txt')).toBe(false);
+  });
+
+  it('does not call backups.save when conflict reason is deleted (no remote content)', async () => {
+    const backups = makeBackups();
+    const a = makeApp({ backups });
+    vi.mocked(transfer.tryUpload).mockResolvedValue({ kind: 'conflict', decision: { kind: 'conflict', reason: 'deleted' } });
+    vi.mocked(transfer.forceUpload).mockResolvedValue({ kind: 'uploaded' });
+    vi.spyOn(win, 'showWarningMessage')
+      .mockResolvedValueOnce('อัปโหลดใหม่')
+      .mockResolvedValueOnce('อัปโหลดใหม่');
+
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(backups.save).not.toHaveBeenCalled();
+    expect(transfer.forceUpload).toHaveBeenCalledOnce();
+  });
+});
+
+describe('structured transfer logging (a.log)', () => {
+  it('logs UPLOAD OK (with and without metaFailed) and UPLOAD FAIL', async () => {
+    const logs: string[] = [];
+    const a = makeApp({ log: l => logs.push(l) });
+
+    vi.mocked(transfer.tryUpload).mockResolvedValueOnce({ kind: 'uploaded' });
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(logs.at(-1)).toMatch(/^UPLOAD OK a\.txt \(\d+ms\)$/);
+
+    vi.mocked(transfer.tryUpload).mockResolvedValueOnce({ kind: 'uploaded', metaFailed: true });
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(logs.at(-1)).toMatch(/^UPLOAD OK a\.txt \(\d+ms\) \[meta failed\]$/);
+
+    vi.mocked(transfer.tryUpload).mockRejectedValueOnce(new Error('offline'));
+    await expect(uploadFlow(a, 'a.txt', uri, true)).rejects.toThrow('offline');
+    expect(logs.at(-1)).toMatch(/^UPLOAD FAIL a\.txt \(\d+ms\): offline$/);
+  });
+
+  it('logs CONFLICT, OVERWRITE OK, and OVERWRITE FAIL', async () => {
+    const logs: string[] = [];
+    const a = makeApp({ log: l => logs.push(l) });
+
+    conflict();
+    vi.mocked(transfer.forceUpload).mockResolvedValueOnce({ kind: 'uploaded', metaFailed: true });
+    vi.spyOn(win, 'showWarningMessage')
+      .mockResolvedValueOnce('เขียนทับ')
+      .mockResolvedValueOnce('เขียนทับ');
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(logs[0]).toBe('CONFLICT a.txt (changed by bob)');
+    expect(logs[1]).toMatch(/^OVERWRITE OK a\.txt \(\d+ms\) \[meta failed\]$/);
+
+    logs.length = 0;
+    vi.mocked(transfer.tryUpload).mockResolvedValueOnce({ kind: 'conflict', decision: { kind: 'conflict', reason: 'deleted' } });
+    vi.mocked(transfer.forceUpload).mockRejectedValueOnce(new Error('denied'));
+    vi.spyOn(win, 'showWarningMessage')
+      .mockResolvedValueOnce('อัปโหลดใหม่')
+      .mockResolvedValueOnce('อัปโหลดใหม่');
+    await expect(uploadFlow(a, 'a.txt', uri, true)).rejects.toThrow('denied');
+
+    expect(logs[0]).toBe('CONFLICT a.txt (deleted)');
+    expect(logs[1]).toMatch(/^OVERWRITE FAIL a\.txt \(\d+ms\): denied$/);
+  });
+
+  it('logs MERGE clean and MERGE markers', async () => {
+    const logs: string[] = [];
+    const a = makeApp({ log: l => logs.push(l) });
+
+    // Clean merge
+    await writeFile(file, 'A\nb\nc');
+    a.ctx.bases.content.mockResolvedValue(Buffer.from('a\nb\nc'));
+    vi.mocked(transfer.tryUpload)
+      .mockResolvedValueOnce({ kind: 'conflict', decision: { kind: 'conflict', reason: 'changed', user: 'bob' }, remoteStat: stat, remoteContent: Buffer.from('a\nb\nC') })
+      .mockResolvedValueOnce({ kind: 'uploaded' });
+    vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('Merge');
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(logs).toContain('CONFLICT a.txt (changed by bob)');
+    expect(logs).toContain('MERGE a.txt (clean)');
+    expect(logs.some(l => /^UPLOAD OK a\.txt \(\d+ms\)$/.test(l))).toBe(true);
+
+    // Markers merge
+    logs.length = 0;
+    await writeFile(file, 'X\nb');
+    a.ctx.bases.content.mockResolvedValue(Buffer.from('a\nb'));
+    vi.mocked(transfer.tryUpload).mockResolvedValueOnce({
+      kind: 'conflict',
+      decision: { kind: 'conflict', reason: 'changed', user: 'bob' },
+      remoteStat: stat,
+      remoteContent: Buffer.from('Y\nb'),
+    });
+    vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('Merge');
+    await uploadFlow(a, 'a.txt', uri, true);
+    expect(logs).toContain('MERGE a.txt (markers)');
+  });
+
+  it('logs DOWNLOAD OK (direct and confirmed) and DOWNLOAD FAIL', async () => {
+    const logs: string[] = [];
+    const a = makeApp({ log: l => logs.push(l) });
+
+    // Direct download
+    a.ctx.bases.get.mockResolvedValue({ mtime: 1, size: 6, hash: sha1(Buffer.from('local\n')) });
+    vi.mocked(transfer.fetchRemote).mockResolvedValueOnce({ stat: { mtime: 2, size: 7 }, data: Buffer.from('remote\n') });
+    await downloadFlow(a, 'a.txt', uri);
+    expect(logs.at(-1)).toMatch(/^DOWNLOAD OK a\.txt \(\d+ms\)$/);
+
+    // Confirmed overwrite download
+    logs.length = 0;
+    a.ctx.bases.get.mockResolvedValue(undefined);
+    vi.mocked(transfer.fetchRemote).mockResolvedValueOnce({ stat: { mtime: 3, size: 8 }, data: Buffer.from('remote2\n') });
+    vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('ดาวน์โหลดทับ');
+    await downloadFlow(a, 'a.txt', uri);
+    expect(logs.at(-1)).toMatch(/^DOWNLOAD OK a\.txt \(\d+ms\)$/);
+
+    // Failed download
+    logs.length = 0;
+    vi.mocked(transfer.fetchRemote).mockRejectedValueOnce(new Error('not found'));
+    await expect(downloadFlow(a, 'a.txt', uri)).rejects.toThrow('not found');
+    expect(logs.at(-1)).toMatch(/^DOWNLOAD FAIL a\.txt \(\d+ms\): not found$/);
   });
 });

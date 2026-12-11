@@ -184,6 +184,21 @@ describe('FtpRemote.stat / list / get', () => {
     expect(clients[0].size.mock.calls).toEqual([['/root/x/old.txt']]);
   });
 
+  it('list({ needStat: false, checkDir: false }): ข้าม SIZE/MDTM และข้าม CWD สำหรับงานค้นหา/Remote Explorer', async () => {
+    const f = (name: string, type: 'f' | 'd' = 'f', modifiedAt?: Date) =>
+      ({ name, size: 42, modifiedAt, isFile: type === 'f', isDirectory: type === 'd', isSymbolicLink: false });
+    const { r, clients } = setup({ list: async () => [f('no-mtime.php'), f('sub', 'd')] });
+    const out = await r.list('app', { needStat: false, checkDir: false });
+    expect(clients[0].cd).not.toHaveBeenCalled();
+    expect(clients[0].list).toHaveBeenCalledWith('/root/app');
+    expect(clients[0].size).not.toHaveBeenCalled();
+    expect(clients[0].lastMod).not.toHaveBeenCalled();
+    expect(out).toEqual([
+      { rel: 'app/no-mtime.php', isDir: false, stat: { mtime: 0, size: 42 } },
+      { rel: 'app/sub', isDir: true, stat: { mtime: 0, size: 42 } },
+    ]);
+  });
+
   it('stat ใช้ MLST (fact เดียวกับ MLSD ของ list) ถ้ามี และปัดเป็นวินาที', async () => {
     const mlst = (facts: string) => async () => ({ code: 250, message: `250-Start of list for /root/a\n ${facts} /root/a\n250 End of list` });
     const { r, clients } = setup({ send: mlst('modify=20200913122640.789;size=12;type=file;UNIX.mode=0644;') }, c => { c.availableListCommands = ['MLSD', 'LIST -a', 'LIST']; });

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BaseStore } from '../../src/baseStore';
 import type { RemoteEntry, RemoteFs } from '../../src/remote';
-import { buildPlan, classify, makeIgnore, pool, walkLocal, walkRemote } from '../../src/sync';
+import { buildPlan, classify, findLocalChanged, makeIgnore, pool, walkLocal, walkRemote } from '../../src/sync';
 
 const dirs: string[] = [];
 const tempDir = async (prefix = 'wl-') => {
@@ -47,7 +47,7 @@ describe('makeIgnore', () => {
   it('ไฟล์ .sftp-tmp ที่ค้างจากการอัปโหลดถูกข้ามเสมอ', () => expect(makeIgnore([])('src/a.ts.1a2b3c4d.sftp-tmp')).toBe(true));
   it('ไฟล์ข้างในโฟลเดอร์ที่ ignore ถูกข้ามด้วย', () => {
     const cfg = makeIgnore(['.vscode', '.git', 'node_modules', 'dist/']);
-    for (const rel of ['.vscode/settings.json', '.vscode/sftp.json', '.git/COMMIT_EDITMSG', 'node_modules/x/index.js', 'dist/a.js', '.sftp-meta/a.php.json', 'src/node_modules/y.js'])
+    for (const rel of ['.vscode/settings.json', '.vscode/team-sftp.json', '.vscode/sftp.json', '.git/COMMIT_EDITMSG', 'node_modules/x/index.js', 'dist/a.js', '.sftp-meta/a.php.json', 'src/node_modules/y.js'])
       expect(cfg(rel), rel).toBe(true);
     expect(cfg('src/dist.ts')).toBe(false);
     expect(cfg('src/a.php')).toBe(false);
@@ -144,5 +144,57 @@ describe('walkRemote / buildPlan', () => {
     expect(plan.upload).toEqual(['local.txt']);
     expect(plan.download).toEqual(['remote.txt']);
     expect(errors).toEqual([['unreadable', err]]);
+  });
+});
+
+describe('findLocalChanged', () => {
+  it('เดินดูทั้งโฟลเดอร์ (ไม่ส่ง onlyRels): แยก new / modified, ข้ามไฟล์ที่ไม่เปลี่ยนและที่ ignore, เรียงตาม rel', async () => {
+    const root = await tempDir('flc-');
+    const bases = new BaseStore(await tempDir('flc-bs-'));
+
+    await mkdir(join(root, 'src'), { recursive: true });
+    await mkdir(join(root, 'node_modules'), { recursive: true });
+    await writeFile(join(root, 'same.txt'), 'unchanged');
+    await writeFile(join(root, 'mod.txt'), 'after');
+    await writeFile(join(root, 'src', 'new.ts'), 'brand-new');
+    await writeFile(join(root, 'node_modules', 'dep.js'), 'ignored');
+
+    await bases.set('same.txt', { mtime: 1, size: 9 }, Buffer.from('unchanged'));
+    await bases.set('mod.txt', { mtime: 1, size: 6 }, Buffer.from('before'));
+
+    const res = await findLocalChanged(root, bases, makeIgnore(['node_modules']));
+    expect(res).toEqual([
+      { rel: 'mod.txt', kind: 'modified' },
+      { rel: 'src/new.ts', kind: 'new' },
+    ]);
+  });
+
+  it('onlyRels: ตรวจเฉพาะไฟล์ที่ระบุ, ตัดซ้ำ, ข้าม ignored / ไฟล์ที่ถูกลบ (ENOENT) / โฟลเดอร์ (EISDIR)', async () => {
+    const root = await tempDir('flc-only-');
+    const bases = new BaseStore(await tempDir('flc-only-bs-'));
+
+    await mkdir(join(root, 'src'), { recursive: true });
+    await mkdir(join(root, 'node_modules'), { recursive: true });
+    await writeFile(join(root, 'src', 'a.ts'), 'new-a');
+    await writeFile(join(root, 'b.ts'), 'v2');
+    await writeFile(join(root, 'other.ts'), 'not-in-onlyRels');
+    await writeFile(join(root, 'same.ts'), 'same');
+    await writeFile(join(root, 'node_modules', 'x.js'), 'ig');
+
+    await bases.set('b.ts', { mtime: 1, size: 2 }, Buffer.from('v1'));
+    await bases.set('same.ts', { mtime: 1, size: 4 }, Buffer.from('same'));
+
+    const res = await findLocalChanged(
+      root,
+      bases,
+      makeIgnore(['node_modules']),
+      ['src/a.ts', 'src/a.ts', 'b.ts', 'same.ts', 'deleted.ts', 'src', 'node_modules/x.js', ''],
+    );
+    expect(res).toEqual([
+      { rel: 'b.ts', kind: 'modified' },
+      { rel: 'src/a.ts', kind: 'new' },
+    ]);
+
+    expect(await findLocalChanged(root, bases, makeIgnore([]), [])).toEqual([]);
   });
 });

@@ -37,11 +37,11 @@ describe('RemoteTree', () => {
 
     const children = await tree.getChildren();
     expect(runSpy).toHaveBeenCalledTimes(1);
-    expect(app.ctx.remote.list).toHaveBeenCalledWith('');
+    expect(app.ctx.remote.list).toHaveBeenCalledWith('', { needStat: false });
     expect(children.map(c => c.rel)).toEqual(['a-dir', 'b-dir', 'a.txt', 'z.txt']);
 
     await tree.getChildren({ rel: 'a-dir', isDir: true, stat: { mtime: 1, size: 0 } });
-    expect(app.ctx.remote.list).toHaveBeenCalledWith('a-dir');
+    expect(app.ctx.remote.list).toHaveBeenCalledWith('a-dir', { needStat: false });
     tree.dispose();
   });
 
@@ -70,6 +70,7 @@ describe('RemoteTree', () => {
     const tree = new RemoteTree(vi.fn());
     const fileItem = tree.getTreeItem({ rel: 'src/index.ts', isDir: false, stat: { mtime: 1, size: 10 } });
     expect(fileItem.label).toBe('index.ts');
+    expect(fileItem.contextValue).toBe('file');
     expect(fileItem.collapsibleState).toBe(vscode.TreeItemCollapsibleState.None);
     expect(fileItem.resourceUri?.scheme).toBe('team-sftp');
     expect(fileItem.resourceUri?.path).toBe('/src/index.ts');
@@ -77,6 +78,7 @@ describe('RemoteTree', () => {
 
     const dirItem = tree.getTreeItem({ rel: 'src/sub', isDir: true, stat: { mtime: 1, size: 0 } });
     expect(dirItem.label).toBe('sub');
+    expect(dirItem.contextValue).toBe('dir');
     expect(dirItem.collapsibleState).toBe(vscode.TreeItemCollapsibleState.Collapsed);
     expect(dirItem.command).toBeUndefined();
     tree.dispose();

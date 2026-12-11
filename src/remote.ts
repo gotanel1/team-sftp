@@ -14,6 +14,12 @@ export interface ConnectOptions {
 }
 
 export interface RemoteEntry { rel: string; isDir: boolean; stat: FileStat }
+export interface ListOptions {
+  /** false = ต้องการแค่ชื่อไฟล์/โฟลเดอร์ ไม่ต้องยิง SIZE/MDTM เพิ่มทีละไฟล์บน FTP ที่ไม่มี MLSD */
+  needStat?: boolean;
+  /** false = ข้าม CWD เช็กโฟลเดอร์ก่อน list (ใช้กับโฟลเดอร์ย่อยที่เพิ่งได้จากแม่ ลด RTT บน FTP) */
+  checkDir?: boolean;
+}
 
 /** สิ่งที่ส่วนอื่นใช้คุยกับเซิร์ฟเวอร์ มีสองตัว: Remote (SFTP) และ FtpRemote (FTP/FTPS) */
 export interface RemoteFs {
@@ -25,7 +31,7 @@ export interface RemoteFs {
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat>;
   writeFile(rel: string, data: Buffer): Promise<void>;
   delete(rel: string): Promise<void>;
-  list(relDir: string): Promise<RemoteEntry[]>;
+  list(relDir: string, opts?: ListOptions): Promise<RemoteEntry[]>;
   end(): Promise<void>;
 }
 
@@ -207,7 +213,7 @@ export class Remote implements RemoteFs {
     return this.run(async c => { await c.delete(this.abs(rel), true); });
   }
 
-  list(relDir: string): Promise<RemoteEntry[]> {
+  list(relDir: string, _opts?: ListOptions): Promise<RemoteEntry[]> {
     return this.run(async c =>
       (await c.list(this.abs(relDir)))
         .filter(e => (e.type === 'd' || e.type === '-') && safeName(e.name))

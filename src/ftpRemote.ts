@@ -5,7 +5,7 @@ import { posix } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { FileStat } from './conflict';
-import { RemoteEntry, RemoteFs, TMP_EXT, closedError, isRetryable, renameAside, safeName } from './remote';
+import { ListOptions, RemoteEntry, RemoteFs, TMP_EXT, closedError, isRetryable, renameAside, safeName } from './remote';
 
 export interface FtpOptions {
   host: string;
@@ -228,15 +228,20 @@ export class FtpRemote implements RemoteFs {
     return this.run(async c => { await c.remove(this.abs(rel)); });
   }
 
-  list(relDir: string): Promise<RemoteEntry[]> {
+  list(relDir: string, opts?: ListOptions): Promise<RemoteEntry[]> {
+    const needStat = opts?.needStat ?? true;
+    const checkDir = opts?.checkDir ?? true;
     return this.run(async c => {
-      await c.cd(this.abs(relDir)); // โฟลเดอร์ไม่มี → 550 ทาง control connection (เหตุผลเดียวกับ get)
+      const absDir = this.abs(relDir);
+      if (checkDir) await c.cd(absDir); // โฟลเดอร์ไม่มี → 550 ทาง control connection (เหตุผลเดียวกับ get)
       const out: RemoteEntry[] = [];
-      for (const f of await c.list(this.abs(relDir))) {
+      for (const f of await c.list(absDir)) {
         if (!(f.isFile || f.isDirectory) || !safeName(f.name)) continue;
         const rel = posix.join(relDir, f.name);
-        // ไม่มีเวลา (เซิร์ฟเวอร์ไม่มี MLSD): stat ทีละไฟล์ให้ได้ค่าเดียวกับ stat ไม่งั้น sync จะเห็นว่าเปลี่ยนทุกรอบ
-        const stat = f.modifiedAt || f.isDirectory ? { mtime: toSeconds(f.modifiedAt?.getTime() ?? 0), size: f.size } : await this.statOf(c, this.abs(rel));
+        // ไม่มีเวลา (เซิร์ฟเวอร์ไม่มี MLSD): stat ทีละไฟล์เฉพาะเมื่อต้องใช้ stat (เช่น sync) ไม่ใช่ตอนค้นหา/Remote Explorer
+        const stat = !needStat || f.modifiedAt || f.isDirectory
+          ? { mtime: toSeconds(f.modifiedAt?.getTime() ?? 0), size: f.size }
+          : await this.statOf(c, this.abs(rel));
         if (stat) out.push({ rel, isDir: f.isDirectory, stat });
       }
       return out;
