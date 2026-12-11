@@ -2,7 +2,7 @@
   "name": "team-sftp",
   "displayName": "Team SFTP",
   "description": "SFTP and FTP/FTPS upload/download for teams: detects conflicts before upload so nobody overwrites a teammate's work",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "gotanel1",
   "private": true,
   "engines": {
@@ -10,9 +10,17 @@
   },
   "main": "./dist/extension.js",
   "activationEvents": [
-    "workspaceContains:.vscode/sftp.json"
+    "workspaceContains:.vscode/team-sftp.json"
   ],
   "contributes": {
+    "languages": [
+      {
+        "id": "jsonc",
+        "filenames": [
+          "team-sftp.json"
+        ]
+      }
+    ],
     "commands": [
       {
         "command": "teamSftp.config",
@@ -55,6 +63,39 @@
         "command": "teamSftp.search",
         "title": "Team SFTP: Search Remote Files",
         "icon": "$(search)"
+      },
+      {
+        "command": "teamSftp.searchInFolder",
+        "title": "Team SFTP: Search in Folder",
+        "icon": "$(search)"
+      },
+      {
+        "command": "teamSftp.diffWithRemote",
+        "title": "Team SFTP: Diff with Remote"
+      },
+      {
+        "command": "teamSftp.uploadChanged",
+        "title": "Team SFTP: Upload Changed Files"
+      },
+      {
+        "command": "teamSftp.restoreBackup",
+        "title": "Team SFTP: Restore Previous Server Version"
+      },
+      {
+        "command": "teamSftp.switchProfile",
+        "title": "Team SFTP: Switch Profile"
+      },
+      {
+        "command": "teamSftp.showLog",
+        "title": "Team SFTP: Show Output Log"
+      },
+      {
+        "command": "teamSftp.copyRemotePath",
+        "title": "Team SFTP: Copy Remote Path"
+      },
+      {
+        "command": "teamSftp.testConnection",
+        "title": "Team SFTP: Test Connection"
       }
     ],
     "views": {
@@ -68,7 +109,7 @@
     "viewsWelcome": [
       {
         "view": "teamSftp.remote",
-        "contents": "ยังไม่มีไฟล์ .vscode/sftp.json ในโปรเจกต์นี้\n[สร้าง sftp.json](command:teamSftp.config)",
+        "contents": "ยังไม่มีไฟล์ .vscode/team-sftp.json ในโปรเจกต์นี้\n[สร้าง team-sftp.json](command:teamSftp.config)",
         "when": "!teamSftp.active"
       }
     ],
@@ -95,6 +136,28 @@
           "command": "teamSftp.download",
           "when": "teamSftp.active",
           "group": "teamSftp@2"
+        },
+        {
+          "command": "teamSftp.searchInFolder",
+          "when": "teamSftp.active && explorerResourceIsFolder",
+          "group": "teamSftp@3"
+        },
+        {
+          "command": "teamSftp.diffWithRemote",
+          "when": "teamSftp.active && !explorerResourceIsFolder",
+          "group": "teamSftp@4"
+        },
+        {
+          "command": "teamSftp.restoreBackup",
+          "when": "teamSftp.active && !explorerResourceIsFolder",
+          "group": "teamSftp@5"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "teamSftp.diffWithRemote",
+          "when": "teamSftp.active",
+          "group": "teamSftp@1"
         }
       ],
       "view/item/context": [
@@ -107,6 +170,26 @@
           "command": "teamSftp.upload",
           "when": "view == teamSftp.remote",
           "group": "teamSftp@2"
+        },
+        {
+          "command": "teamSftp.searchInFolder",
+          "when": "view == teamSftp.remote && viewItem == dir",
+          "group": "teamSftp@3"
+        },
+        {
+          "command": "teamSftp.diffWithRemote",
+          "when": "view == teamSftp.remote && viewItem == file",
+          "group": "teamSftp@4"
+        },
+        {
+          "command": "teamSftp.restoreBackup",
+          "when": "view == teamSftp.remote && viewItem == file",
+          "group": "teamSftp@5"
+        },
+        {
+          "command": "teamSftp.copyRemotePath",
+          "when": "view == teamSftp.remote",
+          "group": "teamSftp@6"
         }
       ]
     },

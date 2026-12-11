@@ -17,9 +17,14 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 - **Download Folder.** Use it once when you start, so every file has a sync base. Bulk operations (Upload, Sync Folder and Download Folder) can be cancelled from the progress notification.
 - **Watcher.** Checks open editor tabs (`stat` first to avoid extra traffic) and notifies you if a file changes on the server.
 - **Remote Explorer.** Browse the server from the **Team SFTP** icon in the Activity Bar, like the old SFTP extension. Click a file to open it.
-- **Search.** The 🔍 button in the Remote Explorer searches file names across the whole server and opens the file you pick. The search box opens at once and fills in while folders are read (shallow folders first), and the title shows which folder is being read, so you can see what to add to `ignore`. The list is saved for this workspace, so later searches are instant; pick **โหลดรายการไฟล์ใหม่** at the top to read it again.
+- **Search.** The 🔍 button in the Remote Explorer searches file names across the server (or right-click any folder in Explorer / Remote Explorer and pick **Team SFTP: Search in Folder** to search only inside that folder). The search box opens at once and fills in while folders are read (shallow folders first, skipping per-file stat calls on FTP to stay fast over high-latency connections), and the title shows which folder is being read so you can see what to add to `ignore`. To protect large servers, scanning pauses automatically at 5,000 files or 500 folders with a **ค้นหาต่อ** button to continue scanning. Completed lists are saved for this workspace, so later searches are instant; pick **โหลดรายการไฟล์ใหม่** at the top to read them again.
 - **Right-click Upload / Download.** Right-click files or folders in the Explorer or the Remote Explorer (multi-select works). Uploads save unsaved editors first and go through the conflict check; a folder download asks first and skips files you haven't saved.
-- **Status bar.** Shows when you're offline, have conflicts, files changed on the server, or saves that didn't upload. Click it to resolve conflicts, retry failed uploads, or act on files changed on the server.
+- **Diff with Remote.** Right-click any file in the Explorer, Editor, or Remote Explorer (or run **Team SFTP: Diff with Remote**) to compare your local copy against the live server file (read-only).
+- **Upload Changed Files.** Quickly find files you changed locally using `git status` (falling back to comparing local files against your sync bases, without walking the remote server), review them in a multi-select picker, and upload only the ones you choose.
+- **Local Auto-Backup & Restore.** Automatically saves up to 10 previous server versions locally per file before uploads and overwrites. Run **Team SFTP: Restore Previous Server Version** (or right-click a file) to preview a diff, restore to your workspace only, or restore directly to the server (backing up the current remote copy first).
+- **Multiple Profiles & Production Guard.** Configure multiple server profiles (such as `staging` and `production`) in `.vscode/team-sftp.json` and switch from the status bar or **Team SFTP: Switch Profile**. Production profiles (`prod` / `production` or `"danger": true`) highlight the status bar in red, and `"confirmUpload": true` requires confirmation before uploading (once per batch for multi-file uploads and Sync Folder).
+- **Output Channel & Connection Test.** Every transfer, conflict, profile switch, and error is logged with timestamps in the **Team SFTP** Output Channel (**Team SFTP: Show Output Log**). Use **Team SFTP: Test Connection** to measure server latency and verify access, and **Team SFTP: Copy Remote Path** in the Remote Explorer to copy full server paths.
+- **Status bar.** Shows when you're offline, have conflicts, files changed on the server, or saves that didn't upload—plus a profile switcher item when multiple profiles are configured. Click the main status item to resolve conflicts, retry failed uploads, or act on files changed on the server.
 
 ## Requirements
 
@@ -28,24 +33,28 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 
 ## Getting started
 
-1. Run **Team SFTP: Config** from the Command Palette. It creates `.vscode/sftp.json`:
+1. Run **Team SFTP: Config** from the Command Palette. It creates `.vscode/team-sftp.json` with a full commented starter template covering all supported options (including a commented multi-profile example):
 
-   ```json
+   ```jsonc
    {
+     "protocol": "sftp",
+     "secure": true,
      "host": "example.com",
      "port": 22,
      "username": "user",
      "privateKeyPath": "~/.ssh/id_ed25519",
      "remotePath": "/var/www/html",
      "uploadOnSave": true,
-     "ignore": ["node_modules"]
+     "confirmUpload": false,
+     "danger": false,
+     "ignore": ["node_modules", "/vendor", "/uploads", "/cache"]
    }
    ```
 
 2. Run **Team SFTP: Download Folder** once to create the sync base for every file.
 3. Edit and save as usual.
 
-### Settings in `sftp.json`
+### Settings in `team-sftp.json`
 
 | Key | Required | Default | Meaning |
 |---|---|---|---|
@@ -59,8 +68,42 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 | `uploadOnSave` | | `true` | Upload when you save |
 | `ignore` | | | Extra names or globs to skip, e.g. `node_modules`, `*.log`, `dist/`, or leading-slash root patterns like `/vendor`. `.vscode`, `.git` and `.sftp-meta` are always skipped |
 | `user` | | `git config user.name` | The name teammates see in conflict messages |
+| `confirmUpload` | | `false` | Ask for confirmation before uploading files (shown once per batch for multi-file uploads and Sync Folder) |
+| `danger` | | `true` for `prod`/`production` profiles, else `false` | Highlights the status bar in red with a `⚠ PRODUCTION` warning |
+| `profiles` | | | Optional map of named server profiles (e.g. `staging`, `production`) inheriting top-level settings and overriding per environment (`ignore` lists are combined) |
+| `defaultProfile` | | First profile in `profiles` | Default profile name used when `profiles` is defined |
 
-Passwords are never stored in `sftp.json`. If you don't set `privateKeyPath`, Team SFTP asks once and keeps the password in VS Code's secret storage. Other keys, such as `name`, `useTempFile` or `openSsh` from other SFTP extensions, are ignored, so an existing `sftp.json` usually works as is.
+`.vscode/team-sftp.json` supports JSONC (`//` line comments, `/* ... */` block comments, and trailing commas). Passwords are never stored in `team-sftp.json` (neither at top level nor inside any profile). If you don't set `privateKeyPath`, Team SFTP asks once and keeps the password in VS Code's secret storage. Team SFTP uses `.vscode/team-sftp.json` (separate from `.vscode/sftp.json`) so it never collides with other SFTP extensions. Other keys, such as `name`, `useTempFile` or `openSsh`, are still ignored if you copy settings over from an existing `sftp.json` (just omit `password`).
+
+### Multiple Profiles (JSONC)
+
+Define shared defaults at the top level and environment overrides inside `"profiles"`:
+
+```jsonc
+{
+  // Shared defaults inherited by every profile
+  "username": "deploy",
+  "privateKeyPath": "~/.ssh/id_ed25519",
+  "ignore": ["node_modules", "*.log"],
+  "defaultProfile": "staging",
+  "profiles": {
+    "staging": {
+      "host": "staging.example.com",
+      "remotePath": "/var/www/staging",
+      "uploadOnSave": true,
+    },
+    "production": {
+      "host": "prod.example.com",
+      "remotePath": "/var/www/html",
+      "uploadOnSave": false,
+      "confirmUpload": true, // Prompts before every upload / batch
+      "danger": true,        // Red status bar warning (auto-enabled for prod/production)
+    },
+  },
+}
+```
+
+Click the profile item in the status bar or run **Team SFTP: Switch Profile** to switch between environments. Each profile keeps its own sync bases, local backups, and search cache.
 
 ### FTP and FTPS
 
@@ -83,10 +126,18 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 
 | Command | What it does |
 |---|---|
-| Team SFTP: Config | Create or open `.vscode/sftp.json` |
+| Team SFTP: Config | Create or open `.vscode/team-sftp.json` |
 | Team SFTP: Upload | Upload the current file, or the files and folders you right-clicked, with the conflict check |
 | Team SFTP: Download | Download the current file, or the files and folders you right-clicked (asks first if you have work that isn't uploaded) |
+| Team SFTP: Diff with Remote | Compare the active or selected file with the current version on the server (read-only) |
+| Team SFTP: Upload Changed Files | Detect locally changed files (via Git or local sync bases) and upload selected ones |
+| Team SFTP: Restore Previous Server Version | Browse local auto-backups, diff against your workspace, and restore locally or to the server |
+| Team SFTP: Switch Profile | Switch the active server profile defined in `.vscode/team-sftp.json` |
+| Team SFTP: Show Output Log | Open the **Team SFTP** Output Channel with timestamped transfer logs |
+| Team SFTP: Copy Remote Path | Copy the full remote path of an item in the Remote Explorer (or active file) to the clipboard |
+| Team SFTP: Test Connection | Verify server connectivity, measure latency, and log connection diagnostics |
 | Team SFTP: Search Remote Files | Search file names on the server and open the one you pick (also the 🔍 button in the Remote Explorer) |
+| Team SFTP: Search in Folder | Search remote file names inside a specific folder (right-click a folder in Explorer or Remote Explorer, or enter a folder path) |
 | Team SFTP: Sync Folder | Two-way sync of the whole project |
 | Team SFTP: Download Folder | Download every file and create sync bases |
 | Team SFTP: Resolve Conflicts | Go through files with conflicts, failed uploads, or server changes |
@@ -98,7 +149,7 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 - On the first connection Team SFTP remembers the server's host key. If it changes later, Team SFTP refuses to connect, because someone may be intercepting the connection. If you changed servers on purpose, run **Forget Host Key**.
 - FTPS works the same way: many FTP servers use a self-signed certificate or one issued for another name, so Team SFTP doesn't check it against certificate authorities. Instead it remembers the certificate's fingerprint on the first connection and refuses to connect (before sending the password) if it changes. Every data connection (file transfers and listings) must either resume that verified TLS session or present the same certificate, otherwise the transfer is aborted before any data is used. **Forget Host Key** clears these too.
 - Plain FTP (`"secure": false`) sends the password and every file unencrypted. Use it only when the server can't do FTPS or SFTP.
-- Passwords go to VS Code secret storage, never to files. `sftp.json` refuses a `password` key. Run **Forget Password** to clear the saved password for the current workspace.
+- Passwords go to VS Code secret storage, never to files. `team-sftp.json` refuses a `password` key. Run **Forget Password** to clear the saved password for the current workspace.
 - **Protecting `.sftp-meta/` in webroots:** Team SFTP automatically writes an Apache `.htaccess` deny file inside `.sftp-meta/` to block HTTP access. On Nginx servers, add `location ~ /\.sftp-meta { deny all; }` to prevent public access.
 - File names that come from the server are checked, so they can't write outside your workspace.
 
@@ -106,7 +157,6 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 
 - There is no file locking. If two people upload the same file within a few milliseconds of each other, the second upload can still win. You'll see it later, because `.sftp-meta` and the watcher show who changed the file.
 - Only the first workspace folder is used.
-- `sftp.json` can't contain comments.
 - Private keys with a passphrase and ssh-agent aren't supported yet.
 - The list of conflicts and failed uploads is lost when VS Code closes. The next save checks the file again, so nothing is overwritten.
 - Uploading to a symlinked file replaces the link with a regular file.

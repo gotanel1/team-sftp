@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- **Separate config file (`.vscode/team-sftp.json`) with full JSONC template.** Team SFTP now uses `.vscode/team-sftp.json` exclusively instead of `.vscode/sftp.json`, so it can coexist cleanly with other SFTP extensions without collisions. `.vscode/team-sftp.json` supports JSONC (`//`, `/* */` comments, trailing commas), is automatically opened in VS Code's `jsonc` mode, and **Team SFTP: Config** generates a complete starter template listing all supported options and a commented multi-profile example.
+- **Multiple Profiles & Production Safety Guard.** Define multiple environments (`staging`, `production`, etc.) under `profiles` with optional `defaultProfile`, switch via the status bar or **Team SFTP: Switch Profile**, highlight production profiles in red (`danger`, enabled automatically for `prod`/`production` names), and require confirmation before uploading with `"confirmUpload": true` (once per batch for multi-file uploads and Sync Folder).
+- **Team SFTP: Diff with Remote.** Open a read-only diff comparing your local file against the server copy anytime from the Explorer, Editor, Remote Explorer, or Command Palette.
+- **Team SFTP: Upload Changed Files.** Detect modified/new local files via Git status (including nested subdirectories of a Git repo) or local sync bases—without scanning the remote server—and upload selected files through the conflict check.
+- **Auto-Backup & Quick Rollback.** Automatically snapshots up to 10 previous server versions per file (atomic, deduplicated, sha1-verified) before uploads and overwrites. Use **Team SFTP: Restore Previous Server Version** to diff and restore locally or directly back to the server.
+- **Output Channel, Test Connection & Copy Remote Path.** Added the **Team SFTP** Output Channel (**Team SFTP: Show Output Log**) with timestamped transfer/latency logs, **Team SFTP: Test Connection** to check connectivity and RTT, and **Team SFTP: Copy Remote Path** in Remote Explorer.
+- **Faster, server-safe Remote Search.** Added **Team SFTP: Search in Folder** (right-click folders in Explorer or Remote Explorer, or enter a folder path), skipped per-file `SIZE`/`MDTM` and redundant subfolder `CWD` calls on FTP/FTPS during search and browsing, and added an automatic safety pause at 5,000 files or 500 folders with a one-click **ค้นหาต่อ** resume button and cache size cap.
+
 ## 0.3.0
 
 - **Team SFTP: Forget Password.** New command to clear the saved password for the current workspace from VS Code secret storage.
