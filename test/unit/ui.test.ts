@@ -492,6 +492,31 @@ describe('downloadFlow', () => {
     expect(await readFile(file, 'utf8')).toBe('local\n');
     expect(a.pending.has('a.txt')).toBe(true);
   });
+
+  it('shows notification progress while downloading and notifies on completion (and not on cancel/error)', async () => {
+    const a = makeApp();
+    a.ctx.bases.get.mockResolvedValue({ mtime: 1, size: 6, hash: sha1(Buffer.from('local\n')) });
+    vi.mocked(transfer.fetchRemote).mockResolvedValue({ stat: { mtime: 2, size: 7 }, data: Buffer.from('remote\n') });
+    const progress = vi.spyOn(win, 'withProgress');
+    const info = vi.spyOn(win, 'showInformationMessage');
+    const spinDispose = vi.fn();
+    const status = vi.spyOn(win, 'setStatusBarMessage').mockReturnValue({ dispose: spinDispose });
+
+    await downloadFlow(a, 'a.txt', uri);
+
+    expect(progress).toHaveBeenCalledWith(
+      expect.objectContaining({ location: vscode.ProgressLocation.Notification, title: 'Team SFTP: กำลังดาวน์โหลด a.txt…' }),
+      expect.any(Function),
+    );
+    expect(spinDispose).toHaveBeenCalledOnce();
+    expect(status).toHaveBeenCalledWith('$(check) ดาวน์โหลด a.txt เสร็จแล้ว', 5000);
+    expect(info).toHaveBeenCalledWith('Team SFTP: ดาวน์โหลด a.txt เสร็จแล้ว');
+
+    info.mockClear();
+    vi.mocked(transfer.fetchRemote).mockRejectedValueOnce(new Error('timeout'));
+    await expect(downloadFlow(a, 'a.txt', uri)).rejects.toThrow('timeout');
+    expect(info).not.toHaveBeenCalled();
+  });
 });
 
 describe('showDiff', () => {

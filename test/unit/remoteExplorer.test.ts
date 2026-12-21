@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
-import { AppRunner, RemoteTree } from '../../src/remoteExplorer';
+import { AppRunner, RemoteTree, filterChildren } from '../../src/remoteExplorer';
 import type { RemoteEntry } from '../../src/remote';
 import type { App } from '../../src/ui';
 
@@ -91,5 +91,36 @@ describe('RemoteTree', () => {
     tree.refresh();
     expect(listener).toHaveBeenCalledTimes(1);
     tree.dispose();
+  });
+
+  it('setFilter shows only matching files inside expanded folders without listing the server, and undefined restores it', async () => {
+    const app = makeApp([{ rel: 'live.txt', isDir: false, stat: { mtime: 1, size: 1 } }]);
+    const run: AppRunner = async fn => fn(app);
+    const tree = new RemoteTree(run);
+    const listener = vi.fn();
+    tree.onDidChangeTreeData(listener);
+
+    tree.setFilter(['src/a/x.ts', 'src/b.ts', 'top.ts']);
+    tree.setFilter(['src/a/x.ts', 'src/b.ts', 'top.ts']); // ซ้ำ: ไม่ refresh
+    expect(listener).toHaveBeenCalledTimes(1);
+    const root = await tree.getChildren();
+    expect(root.map(e => [e.rel, e.isDir])).toEqual([['src', true], ['top.ts', false]]);
+    expect((await tree.getChildren(root[0])).map(e => e.rel)).toEqual(['src/a', 'src/b.ts']);
+    const dirItem = tree.getTreeItem(root[0]) as vscode.TreeItem & { id?: string };
+    expect(dirItem.collapsibleState).toBe(vscode.TreeItemCollapsibleState.Expanded);
+    expect(dirItem.id).toMatch(/^filter\d+:src$/);
+    expect(app.ctx.remote.list).not.toHaveBeenCalled();
+
+    tree.setFilter([]);
+    expect(await tree.getChildren()).toEqual([]);
+
+    tree.setFilter(undefined);
+    expect((await tree.getChildren()).map(e => e.rel)).toEqual(['live.txt']);
+    expect(tree.getTreeItem({ rel: 'd', isDir: true, stat: { mtime: 0, size: 0 } }).collapsibleState).toBe(vscode.TreeItemCollapsibleState.Collapsed);
+    tree.dispose();
+  });
+
+  it('filterChildren does not treat a sibling with the same prefix as a child', () => {
+    expect(filterChildren(['src/x.ts', 'src2/y.ts'], 'src').map(e => e.rel)).toEqual(['src/x.ts']);
   });
 });

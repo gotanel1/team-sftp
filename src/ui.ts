@@ -324,25 +324,34 @@ export async function showDiff(a: App, rel: string, uri: vscode.Uri, theirs: Buf
   await vscode.commands.executeCommand('vscode.diff', left, uri, `${rel} (เซิร์ฟเวอร์ ↔ ของคุณ)`);
 }
 
+function notifyDownloaded(rel: string) {
+  vscode.window.setStatusBarMessage(`$(check) ดาวน์โหลด ${rel} เสร็จแล้ว`, 5000);
+  void vscode.window.showInformationMessage(`Team SFTP: ดาวน์โหลด ${rel} เสร็จแล้ว`);
+}
+
 export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promise<void> {
   const step = await serial(rel, async (): Promise<{ kind: 'done' } | { kind: 'dirty' } | { kind: 'confirm'; remote: Fetched; fetchMs: number }> => {
     if (isDirty(uri)) return { kind: 'dirty' };
     const t0 = Date.now();
     const spin = vscode.window.setStatusBarMessage(`$(sync~spin) กำลังดาวน์โหลด ${rel}…`);
     try {
-      const remote = await fetchRemote(a.ctx, rel);
-      const local = await readLocal(uri);
-      const hash = local && sha1(local);
-      // save แล้วแต่ยังไม่ได้อัปโหลด (หรือไม่มี base และต่างจากเซิร์ฟเวอร์): ดาวน์โหลดทับจะทำงานหาย
-      if (hash && hash !== (await a.ctx.bases.get(rel))?.hash && hash !== sha1(remote.data)) {
-        return { kind: 'confirm', remote, fetchMs: Date.now() - t0 };
-      }
-      await writeLocal(a, rel, uri, remote.data, remote);
-      a.pending.delete(rel);
-      a.refreshStatus();
-      a.log?.(`DOWNLOAD OK ${rel} (${Date.now() - t0}ms)`);
-      vscode.window.setStatusBarMessage(`$(check) ดาวน์โหลด ${rel}`, 3000);
-      return { kind: 'done' };
+      return await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Team SFTP: กำลังดาวน์โหลด ${rel}…` },
+        async () => {
+          const remote = await fetchRemote(a.ctx, rel);
+          const local = await readLocal(uri);
+          const hash = local && sha1(local);
+          // save แล้วแต่ยังไม่ได้อัปโหลด (หรือไม่มี base และต่างจากเซิร์ฟเวอร์): ดาวน์โหลดทับจะทำงานหาย
+          if (hash && hash !== (await a.ctx.bases.get(rel))?.hash && hash !== sha1(remote.data)) {
+            return { kind: 'confirm', remote, fetchMs: Date.now() - t0 };
+          }
+          await writeLocal(a, rel, uri, remote.data, remote);
+          a.pending.delete(rel);
+          a.refreshStatus();
+          a.log?.(`DOWNLOAD OK ${rel} (${Date.now() - t0}ms)`);
+          return { kind: 'done' };
+        },
+      );
     } catch (e: any) {
       a.log?.(`DOWNLOAD FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
       throw e;
@@ -354,7 +363,10 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
     vscode.window.showWarningMessage(dirtyMessage(rel));
     return;
   }
-  if (step.kind === 'done') return;
+  if (step.kind === 'done') {
+    notifyDownloaded(rel);
+    return;
+  }
 
   const ok = await vscode.window.showWarningMessage(`${rel} ในเครื่องมีการแก้ที่ยังไม่ได้อัปโหลด จะดาวน์โหลดทับไหม?`, { modal: true }, 'ดาวน์โหลดทับ');
   if (ok !== 'ดาวน์โหลดทับ') return;
@@ -367,7 +379,6 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
       a.pending.delete(rel);
       a.refreshStatus();
       a.log?.(`DOWNLOAD OK ${rel} (${step.fetchMs + (Date.now() - t1)}ms)`);
-      vscode.window.setStatusBarMessage(`$(check) ดาวน์โหลด ${rel}`, 3000);
       return false;
     } catch (e: any) {
       a.log?.(`DOWNLOAD FAIL ${rel} (${step.fetchMs + (Date.now() - t1)}ms): ${e?.message ?? e}`);
@@ -375,4 +386,5 @@ export async function downloadFlow(a: App, rel: string, uri: vscode.Uri): Promis
     }
   });
   if (dirty) vscode.window.showWarningMessage(dirtyMessage(rel));
+  else notifyDownloaded(rel);
 }

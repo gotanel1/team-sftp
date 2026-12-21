@@ -17,6 +17,8 @@ import { buildPlan, findLocalChanged, makeIgnore, pool, walkLocal, walkRemote } 
 import { App, DirtyError, confirmProductionUpload, dirtyMessage, downloadFlow, isDirty, readLocal, safeWriteLocalFile, sameUri, serial, showDiff, uploadFlow, uploaded, writeLocal } from './ui';
 import { Watcher } from './watcher';
 import { RemoteTree } from './remoteExplorer';
+import { RemoteSearchView } from './searchView';
+export { SEARCH_LIMITS } from './searchView';
 
 const TEMPLATE = `{
   // รองรับ comment (//, /* */) และ trailing comma; ห้ามใส่ "password" ในไฟล์นี้ (ระบบจะถามแล้วเก็บใน SecretStorage ให้)
@@ -61,7 +63,6 @@ type UriOf = (rel: string) => vscode.Uri;
 const HOSTKEY_PREFIX = 'teamSftp.hostkey:';
 const PROFILE_KEY = 'teamSftp.profile';
 const DIFF_SCHEME = 'team-sftp-diff';
-export const SEARCH_LIMITS = { maxFiles: 5000, maxDirs: 500, maxCacheFiles: 20_000 };
 const ignoredMessage = (rel: string) => `${rel} อยู่ใน ignore ของ ${CONFIG_FILE} (หรือเป็นไฟล์ของระบบ) อัปโหลด/ดาวน์โหลดไม่ได้`;
 const PLAIN_FTP_WARNING = 'FTP แบบไม่เข้ารหัส: รหัสผ่านและไฟล์ถูกส่งเป็นข้อความธรรมดา คนในเครือข่ายเดียวกันอ่านได้';
 const isNotFound = (e: any) => e?.code === 'ENOENT' || e?.code === 'FileNotFound' || e?.name === 'EntryNotFound (FileSystemError)';
@@ -128,6 +129,7 @@ export function activate(context: vscode.ExtensionContext) {
   const uriOf: UriOf = rel => vscode.Uri.joinPath(folder.uri, rel);
 
   const watcher = new Watcher(() => app, relOf, uriOf);
+  let searchView: RemoteSearchView | undefined;
 
   const reset = () => {
     gen++;
@@ -140,6 +142,7 @@ export function activate(context: vscode.ExtensionContext) {
       void old.ctx.remote.end();
     }
     watcher.reset();
+    searchView?.reset();
     status.text = '';
     status.tooltip = undefined;
     status.backgroundColor = undefined;
@@ -268,6 +271,7 @@ export function activate(context: vscode.ExtensionContext) {
   })();
 
   const tree = new RemoteTree(run, async () => { await initActive; return active; });
+  searchView = new RemoteSearchView({ context, run, getCachedConfig, relOf, uriOf, ignoredMessage, onFilter: files => tree.setFilter(files) });
   const cfgWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, CONFIG_REL));
   const onCfgChanged = () => { setActive(true); reset(); tree.refresh(); void refreshProfileBar(); };
   const onCfgDeleted = () => { setActive(false); reset(); tree.refresh(); };
@@ -278,6 +282,7 @@ export function activate(context: vscode.ExtensionContext) {
     output,
     watcher,
     tree,
+    searchView,
     diffChanged,
     vscode.workspace.registerTextDocumentContentProvider(DIFF_SCHEME, diffProvider),
     cfgWatcher,
@@ -285,6 +290,7 @@ export function activate(context: vscode.ExtensionContext) {
     cfgWatcher.onDidChange(onCfgChanged),
     cfgWatcher.onDidDelete(onCfgDeleted),
     vscode.window.registerTreeDataProvider('teamSftp.remote', tree),
+    vscode.window.registerWebviewViewProvider(RemoteSearchView.viewId, searchView, { webviewOptions: { retainContextWhenHidden: true } }),
 
     vscode.workspace.onDidSaveTextDocument(doc => {
       if (sameUri(doc.uri, cfgUri)) {
@@ -406,7 +412,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('teamSftp.refresh', () => tree.refresh()),
     vscode.commands.registerCommand('teamSftp.search', (startDir?: unknown) => {
       const dir = typeof startDir === 'string' ? startDir.replace(/^\/+|\/+$/g, '') : '';
-      return run(a => searchRemote(context, a, dir, relOf, uriOf));
+      return searchView!.openSearch(dir);
     }),
     vscode.commands.registerCommand('teamSftp.searchInFolder', async (arg?: unknown) => {
       let dir: string | undefined;
@@ -437,7 +443,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showErrorMessage(`Team SFTP: โฟลเดอร์ ${dir} อยู่นอกโปรเจกต์`);
         return;
       }
-      return run(a => searchRemote(context, a, dir, relOf, uriOf));
+      return searchView!.openSearch(dir);
     }),
 
     vscode.commands.registerCommand('teamSftp.openRemote', (rel: string) =>
@@ -1321,174 +1327,41 @@ async function downloadFolder(a: App, uriOf: UriOf, dir = '') {
     'ดาวน์โหลด',
   );
   if (ok !== 'ดาวน์โหลด') return;
+  let downloadedCount = 0;
+  let cancelled = false;
   const failed = await vscode.window.withProgress({ ...progress, title: 'Team SFTP: กำลังดาวน์โหลด' }, async (p, token) => {
     let done = 0;
-    return poolEach(files, () => p.report({ message: `${++done}/${files.length}` }), rel =>
+    const res = await poolEach(files, () => p.report({ message: `${++done}/${files.length}` }), rel =>
       serial(rel, async () => {
+        const uri = uriOf(rel);
         const remote = await fetchRemote(a.ctx, rel);
-        await writeLocal(a, rel, uriOf(rel), remote.data, remote);
+        // งานในเครื่องที่ยังไม่ได้อัปโหลด (แก้หลัง sync ล่าสุด หรืออัปโหลดไม่สำเร็จ) ห้ามเขียนทับ ไฟล์ที่ไม่มี base ยังเขียนทับตามที่ modal เตือน
+        const local = await readLocal(uri);
+        const localHash = local && sha1(local);
+        const base = await a.ctx.bases.get(rel);
+        if (localHash && localHash !== sha1(remote.data) && (a.unsent.has(rel) || (base && localHash !== base.hash))) {
+          throw new Error('มีการแก้ในเครื่องที่ยังไม่ได้อัปโหลด ข้ามไม่เขียนทับ (ใช้ Sync Folder หรือ Download ทีละไฟล์)');
+        }
+        await writeLocal(a, rel, uri, remote.data, remote);
+        downloadedCount++;
       }),
       token,
     );
+    if (token.isCancellationRequested) cancelled = true;
+    return res;
   });
   a.refreshStatus();
-  a.log?.(`DOWNLOAD FOLDER${dir ? ` ${dir}` : ''} ${files.length - failed.length}/${files.length} ok, ${failed.length} failed`);
-  reportFailed([...walkErrors, ...failed]);
-}
-
-async function searchRemote(
-  context: vscode.ExtensionContext,
-  a: App,
-  startDir: string,
-  relOf: (uri: vscode.Uri) => string | undefined,
-  uriOf: UriOf,
-) {
-  if (startDir) {
-    if (a.ignored(startDir)) throw new Error(ignoredMessage(startDir));
-    if (relOf(uriOf(startDir)) !== startDir) throw new Error(`ค้นหาใน ${startDir} ไม่ได้`);
+  a.log?.(`DOWNLOAD FOLDER${dir ? ` ${dir}` : ''} ${downloadedCount}/${files.length} ok, ${failed.length} failed${cancelled ? ' (cancelled)' : ''}`);
+  const scope = dir ? ` ใน ${dir}` : '';
+  const summary = cancelled
+    ? `ยกเลิกการดาวน์โหลด (ดาวน์โหลดแล้ว ${downloadedCount}/${files.length} ไฟล์)`
+    : failed.length
+      ? `ดาวน์โหลดเสร็จแล้ว ${downloadedCount}/${files.length} ไฟล์${scope} (ไม่สำเร็จ ${failed.length})`
+      : `ดาวน์โหลดเสร็จแล้ว ${downloadedCount}/${files.length} ไฟล์${scope}`;
+  vscode.window.setStatusBarMessage(cancelled || failed.length ? `Team SFTP: ${summary}` : `$(check) ${summary}`, 5000);
+  if (walkErrors.length || failed.length) {
+    reportFailed([...walkErrors, ...failed]);
+  } else {
+    void vscode.window.showInformationMessage(`Team SFTP: ${summary}`);
   }
-  // รายการเก่าเก็บใน workspaceState: เปิด VS Code ใหม่ก็ค้นได้ทันที ไม่ต้องอ่านทั้งเซิร์ฟเวอร์ใหม่
-  const key = startDir
-    ? `teamSftp.search:${a.cfg.host}:${a.cfg.port}:${a.cfg.remotePath}:${startDir}`
-    : `teamSftp.search:${a.cfg.host}:${a.cfg.port}:${a.cfg.remotePath}`;
-  const scopeLabel = startDir ? ` ใน /${startDir}` : '';
-  const saved = context.workspaceState.get<{ files: string[]; at: number }>(key);
-  const savedFiles = saved ? saved.files.filter(rel => !a.ignored(rel)) : undefined; // ignore อาจเพิ่มหลังเก็บรายการ (ไม่แก้ array เดิม)
-  const reload: vscode.QuickPickItem = { label: '$(refresh) โหลดรายการไฟล์ใหม่', description: '', alwaysShow: true };
-  const item = (rel: string): vscode.QuickPickItem => ({ label: path.posix.basename(rel), description: rel });
-  const qp = vscode.window.createQuickPick<vscode.QuickPickItem>();
-  qp.matchOnDescription = true;
-  qp.placeholder = startDir ? `ค้นหาชื่อไฟล์ใน /${startDir}` : 'ค้นหาชื่อไฟล์บนเซิร์ฟเวอร์';
-
-  let closed = false;
-  let scanning = false;
-  let continueItem: vscode.QuickPickItem | undefined;
-  let fileLimit = SEARCH_LIMITS.maxFiles;
-  let dirLimit = SEARCH_LIMITS.maxDirs;
-  let dirsScanned = 0;
-  const files: string[] = [];
-  const fileItems: vscode.QuickPickItem[] = [];
-  const pendingFiles: string[] = [];
-  const skippedDirs: string[] = [];
-  const queue: string[] = [startDir];
-
-  const runScan = async () => {
-    scanning = true;
-    continueItem = undefined;
-    qp.busy = true;
-    let paused = false;
-    let shownAt = 0;
-    try {
-      while (pendingFiles.length && files.length < fileLimit) {
-        const rel = pendingFiles.shift()!;
-        files.push(rel);
-        fileItems.push(item(rel));
-      }
-      if (pendingFiles.length) {
-        paused = true;
-      } else {
-        while (queue.length && !closed) {
-          if (files.length >= fileLimit || dirsScanned >= dirLimit) {
-            paused = true;
-            break;
-          }
-          const dir = queue.shift()!;
-          dirsScanned++;
-          qp.title = `กำลังอ่าน /${dir} · พบ ${files.length} ไฟล์ · อ่านแล้ว ${dirsScanned} โฟลเดอร์ · เหลือ ${queue.length} โฟลเดอร์ (ช้าที่ไหน ใส่ใน ignore ได้)`;
-          let entries;
-          try {
-            // ข้าม SIZE/MDTM (needStat: false) และข้าม CWD ซ้ำกับโฟลเดอร์ย่อย (checkDir: false) ลดภาระและ RTT บน FTP/FTPS
-            entries = await a.ctx.remote.list(dir, { needStat: false, checkDir: dir === startDir });
-          } catch (e) {
-            if (dir === startDir) throw e;
-            skippedDirs.push(dir);
-            continue;
-          }
-          for (const e of entries) {
-            if (a.ignored(e.rel)) continue;
-            if (e.isDir) queue.push(e.rel);
-            else if (files.length < fileLimit) {
-              files.push(e.rel);
-              fileItems.push(item(e.rel));
-            } else {
-              pendingFiles.push(e.rel);
-            }
-          }
-          if (pendingFiles.length || (files.length >= fileLimit && queue.length)) {
-            paused = true;
-            break;
-          }
-          if (Date.now() - shownAt > 500 || !queue.length) {
-            shownAt = Date.now();
-            qp.items = [...fileItems];
-          } // อัปเดตทุกครึ่งวินาที ไม่ให้รายการกระตุก
-        }
-      }
-    } catch (e) {
-      if (!closed) qp.hide();
-      throw e;
-    } finally {
-      scanning = false;
-    }
-    if (closed) return; // ปิดก่อนอ่านเสร็จ: ไม่เก็บรายการที่ไม่ครบ
-    if (paused && (queue.length || pendingFiles.length)) {
-      qp.busy = false;
-      const remaining = queue.length ? `เหลือ ${queue.length} โฟลเดอร์` : `เหลืออีก ${pendingFiles.length} ไฟล์ในโฟลเดอร์นี้`;
-      continueItem = {
-        label: `$(debug-continue) ค้นหาต่อ (หยุดที่ ${files.length} ไฟล์ / ${dirsScanned} โฟลเดอร์)`,
-        description: `${remaining} · แนะนำเพิ่มโฟลเดอร์ใหญ่ลง ignore`,
-        alwaysShow: true,
-      };
-      qp.items = [continueItem, reload, ...fileItems];
-      qp.title = `พบ ${files.length} ไฟล์${scopeLabel} (หยุดชั่วคราวเพื่อลดภาระเซิร์ฟเวอร์ · ${remaining})`;
-      return;
-    }
-    files.sort();
-    // ไม่เก็บ cache ถ้าขนาดใหญ่มาก กัน workspaceState (state.vscdb) บวม
-    if (files.length <= SEARCH_LIMITS.maxCacheFiles) {
-      void context.workspaceState.update(key, { files, at: Date.now() });
-    }
-    qp.busy = false;
-    qp.items = [reload, ...files.map(item)];
-    qp.title = skippedDirs.length
-      ? `${files.length} ไฟล์${scopeLabel} (ข้าม ${skippedDirs.length} โฟลเดอร์ที่อ่านไม่ได้)`
-      : `${files.length} ไฟล์${scopeLabel}`;
-  };
-
-  qp.onDidHide(() => { closed = true; qp.dispose(); });
-  qp.onDidAccept(async () => {
-    const pick = qp.selectedItems[0];
-    if (pick === reload) {
-      qp.hide();
-      await context.workspaceState.update(key, undefined);
-      if (startDir) void vscode.commands.executeCommand('teamSftp.search', startDir);
-      else void vscode.commands.executeCommand('teamSftp.search');
-      return;
-    }
-    if (continueItem && pick === continueItem) {
-      if (scanning) return;
-      fileLimit += SEARCH_LIMITS.maxFiles;
-      dirLimit += SEARCH_LIMITS.maxDirs;
-      void runScan().catch((e: any) => {
-        if (!closed) qp.hide();
-        vscode.window.showErrorMessage(`Team SFTP: ${e?.message ?? e}`);
-      });
-      return;
-    }
-    if (pick?.description) {
-      qp.hide();
-      void vscode.commands.executeCommand('teamSftp.openRemote', pick.description);
-    }
-  });
-
-  if (saved && savedFiles) {
-    qp.items = [reload, ...savedFiles.map(item)];
-    qp.title = `${savedFiles.length} ไฟล์${scopeLabel} · อ่านเมื่อ ${new Date(saved.at).toLocaleString()} (ไฟล์ใหม่ไม่ขึ้น? เลือก โหลดรายการไฟล์ใหม่)`;
-    qp.show();
-    return;
-  }
-
-  // ยังไม่มีรายการ: เปิดช่องค้นหาทันทีแล้วทยอยใส่ไฟล์ทีละโฟลเดอร์ (โฟลเดอร์ตื้นก่อน) ค้นได้ระหว่างรอ
-  qp.show();
-  await runScan();
 }

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.4
+
+- **New extension logo** for the Marketplace and the Extensions view.
+- **Sidebar Search is now a Filter for Remote Explorer.** Typing in the box above **Remote Explorer** (renamed from **Search** to **Filter**) narrows Remote Explorer itself to the matching files, shown inside their folders with every folder expanded, instead of listing results in a separate flat list. Clearing the box restores the full tree, and Enter opens the file when exactly one matches. Filtering uses the cached remote file list, so it makes no extra server calls.
+- **Fixed: Download Folder could overwrite unsent local work.** Files edited locally since the last sync, or saved while an upload failed (e.g. offline), are now skipped and listed instead of being overwritten by the server copy. Files with no sync base are still overwritten as the confirmation dialog warns.
+
+## 0.4.3
+
+- **Left-sidebar Search panel.** Moved Remote Search from the top QuickPick popup into a persistent **Search** panel directly above **Remote Explorer** in the Team SFTP sidebar (`teamSftp.searchView`), with live filtering, folder-scope badge (via **Search in Folder**), Stop/Reload/Continue controls, keyboard navigation, and workspace cache support.
+- **Clear download progress & completion feedback.** Single-file downloads now show a VS Code progress notification while downloading and a completion notification + status bar confirmation when finished; folder downloads now also report completion and cancellation summaries with accurate downloaded file counts.
+
 ## 0.4.2
 
 - **Fixed (Windows): local file disappearing on Download / Restore.** Replaced `vscode.workspace.fs.rename(..., { overwrite: true })` (which unlinks the target file before renaming on Windows) with native `fs.rename` + retry on transient `EPERM`/`EBUSY`/`EACCES` locks and safe in-place write fallback, ensuring the local file is never deleted if a lock occurs. Added the same Windows lock retry to `BaseStore` and `BackupStore`, and added a truncated 0-byte download guard in `FtpRemote.get` and `fetchRemote`.

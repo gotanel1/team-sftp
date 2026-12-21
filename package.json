@@ -2,8 +2,9 @@
   "name": "team-sftp",
   "displayName": "Team SFTP",
   "description": "SFTP and FTP/FTPS upload/download for teams: detects conflicts before upload so nobody overwrites a teammate's work",
-  "version": "0.4.2",
+  "version": "0.4.4",
   "publisher": "gotanel1",
+  "icon": "media/logo.png",
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
@@ -104,6 +105,12 @@
     ],
     "views": {
       "teamSftp": [
+        {
+          "type": "webview",
+          "id": "teamSftp.searchView",
+          "name": "Filter",
+          "when": "teamSftp.active"
+        },
         {
           "id": "teamSftp.remote",
           "name": "Remote Explorer"

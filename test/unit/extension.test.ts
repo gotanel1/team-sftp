@@ -105,6 +105,7 @@ interface Harness {
   profileStatus: any;
   output: { name: string; lines: string[]; show: ReturnType<typeof vi.fn>; append: (s: string) => void; appendLine: (s: string) => void; clear: () => void; hide: () => void; dispose: () => void };
   tree: any;
+  searchView: any;
   cfgWatcher: any;
   diffProviders: Map<string, vscode.TextDocumentContentProvider>;
   secrets: Map<string, string>;
@@ -149,6 +150,7 @@ async function setupWorkspace(
   const statusItems: any[] = [];
   let outputChannel: any;
   let treeProvider: any;
+  let searchViewProvider: any;
   let cfgWatcher: any;
 
   vi.spyOn(win, 'createStatusBarItem').mockImplementation(() => {
@@ -180,6 +182,10 @@ async function setupWorkspace(
   });
   vi.spyOn(win, 'registerTreeDataProvider').mockImplementation((...args: any[]) => {
     treeProvider = args[1];
+    return { dispose() {} };
+  });
+  vi.spyOn(win, 'registerWebviewViewProvider').mockImplementation((...args: any[]) => {
+    searchViewProvider = args[1];
     return { dispose() {} };
   });
   vi.spyOn(ws, 'createFileSystemWatcher').mockImplementation(() => {
@@ -251,6 +257,7 @@ async function setupWorkspace(
     profileStatus: statusItems[1],
     output: outputChannel,
     tree: treeProvider,
+    searchView: searchViewProvider,
     cfgWatcher,
     diffProviders,
     secrets: secretsMap,
@@ -326,6 +333,10 @@ describe('package.json contributions', () => {
         expect.objectContaining({ command: 'teamSftp.searchInFolder', when: 'teamSftp.active && explorerResourceIsFolder' }),
       ]),
     );
+    expect(pkg.contributes.views.teamSftp).toEqual([
+      expect.objectContaining({ id: 'teamSftp.searchView', type: 'webview', name: 'Filter', when: 'teamSftp.active' }),
+      expect.objectContaining({ id: 'teamSftp.remote', name: 'Remote Explorer' }),
+    ]);
     expect(pkg.contributes.viewsWelcome).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -730,35 +741,35 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
     expect(win.showTextDocument).not.toHaveBeenCalled();
   });
 
+  function attachSearchWebview(searchView: any) {
+    const receive = new vscode.EventEmitter<unknown>();
+    const disposeEvt = new vscode.EventEmitter<void>();
+    const posted: any[] = [];
+    const view: any = {
+      webview: {
+        options: {},
+        html: '',
+        postMessage: vi.fn(async (msg: unknown) => { posted.push(msg); return true; }),
+        onDidReceiveMessage: receive.event,
+      },
+      onDidDispose: disposeEvt.event,
+    };
+    searchView.resolveWebviewView(view);
+    return {
+      view,
+      posted,
+      send: (msg: unknown) => receive.fire(msg),
+      dispose: () => disposeEvt.fire(),
+      lastState: () => [...posted].reverse().find(m => m.type === 'state')?.state,
+    };
+  }
+
   it('search awaits workspaceState.update before reload, does not mutate cached array, and skips unreadable subdirs', async () => {
-    const h = await setupWorkspace();
+    const h = await setupWorkspace({ host: 'example.com', port: 22, username: 'alice', remotePath: '/var/www', uploadOnSave: true, user: 'alice', ignore: ['node_modules'] });
+    const wv = attachSearchWebview(h.searchView);
     const cachedFiles = ['a.txt', 'node_modules/x.js'];
     const key = 'teamSftp.search:example.com:22:/var/www';
     h.workspaceState.set(key, { files: cachedFiles, at: 1000 });
-
-    const createdQps: any[] = [];
-    vi.spyOn(win, 'createQuickPick').mockImplementation(() => {
-      const accept = new vscode.EventEmitter<void>();
-      const hide = new vscode.EventEmitter<void>();
-      const qp: any = {
-        items: [],
-        selectedItems: [],
-        title: '',
-        placeholder: '',
-        matchOnDescription: false,
-        busy: false,
-        visible: false,
-        onDidAccept: accept.event,
-        onDidHide: hide.event,
-        _accept: accept,
-        _hide: hide,
-        show() { this.visible = true; },
-        hide() { if (!this.visible) return; this.visible = false; hide.fire(); },
-        dispose() { accept.dispose(); hide.dispose(); },
-      };
-      createdQps.push(qp);
-      return qp;
-    });
 
     const eventsOrder: string[] = [];
     h.context.workspaceState.update.mockImplementation(async (k: string, v: unknown) => {
@@ -767,38 +778,33 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
       else h.workspaceState.set(k, v);
       eventsOrder.push(`update:${v === undefined ? 'clear' : 'set'}`);
     });
-    vi.spyOn(cmds, 'executeCommand').mockImplementation(async (...args: unknown[]) => {
-      h.executed.push(args);
-      if (args[0] === 'teamSftp.search') eventsOrder.push('re-search');
-      return undefined;
-    });
+    nextRemoteImpl = {
+      list: vi.fn(async (dir: string) => {
+        if (dir === '') {
+          eventsOrder.push('list:root');
+          return [
+            { rel: 'ok.txt', isDir: false, stat: { mtime: 1, size: 1 } },
+            { rel: 'secret-dir', isDir: true, stat: { mtime: 1, size: 0 } },
+          ];
+        }
+        throw new Error('Permission denied');
+      }),
+    };
 
     await h.commands.get('teamSftp.search')!();
-    // Original cached array must NOT be mutated in place
+    // Focuses left sidebar Search view and does NOT mutate cached array in place
+    expect(h.executed).toContainEqual(['teamSftp.searchView.focus']);
     expect(cachedFiles).toEqual(['a.txt', 'node_modules/x.js']);
-    const qp1 = createdQps[0];
-    qp1.selectedItems = [qp1.items[0]]; // reload item
-    qp1._accept.fire();
+    expect(wv.lastState()).toMatchObject({ status: 'ready', items: ['a.txt'], totalFiles: 1 });
+    expect(wv.posted).toContainEqual({ type: 'focus' });
 
+    // Clicking reload clears cache BEFORE listing remote, then skips unreadable subdirectory
+    wv.send({ type: 'reload' });
     await vi.waitFor(() => {
-      expect(eventsOrder).toEqual(['update:clear', 're-search']);
+      expect(wv.lastState()?.message).toContain('ข้าม 1 โฟลเดอร์ที่อ่านไม่ได้');
     });
-
-    // Now test fresh search with an unreadable subdirectory
-    remoteInstances[0].list.mockImplementation(async (dir: string) => {
-      if (dir === '') {
-        return [
-          { rel: 'ok.txt', isDir: false, stat: { mtime: 1, size: 1 } },
-          { rel: 'secret-dir', isDir: true, stat: { mtime: 1, size: 0 } },
-        ];
-      }
-      throw new Error('Permission denied');
-    });
-
-    await h.commands.get('teamSftp.search')!();
-    const qp2 = createdQps[1];
-    expect(qp2.title).toContain('ข้าม 1 โฟลเดอร์ที่อ่านไม่ได้');
-    expect(qp2.items.map((i: any) => i.description)).toContain('ok.txt');
+    expect(eventsOrder.slice(0, 2)).toEqual(['update:clear', 'list:root']);
+    expect(wv.lastState()?.items).toContain('ok.txt');
     expect(win.showErrorMessage).not.toHaveBeenCalled();
     // Root checks dir existence (checkDir: true), discovered subdirs skip redundant CWD (checkDir: false); both skip stat
     expect(remoteInstances[0].list).toHaveBeenCalledWith('', { needStat: false, checkDir: true });
@@ -807,20 +813,7 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
 
   it('searchInFolder searches only inside the target folder (Remote Explorer, Explorer Uri, and input box) with separate cache', async () => {
     const h = await setupWorkspace();
-    const createdQps: any[] = [];
-    vi.spyOn(win, 'createQuickPick').mockImplementation(() => {
-      const accept = new vscode.EventEmitter<void>();
-      const hide = new vscode.EventEmitter<void>();
-      const qp: any = {
-        items: [], selectedItems: [], title: '', placeholder: '', matchOnDescription: false, busy: false, visible: false,
-        onDidAccept: accept.event, onDidHide: hide.event, _accept: accept, _hide: hide,
-        show() { this.visible = true; },
-        hide() { if (!this.visible) return; this.visible = false; hide.fire(); },
-        dispose() { accept.dispose(); hide.dispose(); },
-      };
-      createdQps.push(qp);
-      return qp;
-    });
+    const wv = attachSearchWebview(h.searchView);
 
     nextRemoteImpl = {
       list: vi.fn(async (dir: string) => {
@@ -839,30 +832,33 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
 
     // 1. Trigger from Remote Explorer directory item
     await h.commands.get('teamSftp.searchInFolder')!({ rel: 'app/themes', isDir: true });
+    expect(h.executed).toContainEqual(['teamSftp.searchView.focus']);
     expect(remoteInstances[0].list).toHaveBeenCalledWith('app/themes', { needStat: false, checkDir: true });
     expect(remoteInstances[0].list).toHaveBeenCalledWith('app/themes/parts', { needStat: false, checkDir: false });
-    expect(createdQps[0].placeholder).toBe('ค้นหาชื่อไฟล์ใน /app/themes');
-    expect(createdQps[0].items.map((i: any) => i.description)).toEqual(['', 'app/themes/header.php', 'app/themes/parts/nav.php']);
+    expect(wv.lastState()).toMatchObject({
+      startDir: 'app/themes',
+      status: 'ready',
+      items: ['app/themes/header.php', 'app/themes/parts/nav.php'],
+    });
     const folderCacheKey = 'teamSftp.search:example.com:22:/var/www:app/themes';
     expect(h.workspaceState.get(folderCacheKey)).toMatchObject({ files: ['app/themes/header.php', 'app/themes/parts/nav.php'] });
 
     // Clicking reload on a subfolder search reloads the SAME subfolder
-    const reloadCmds: unknown[][] = [];
-    vi.spyOn(cmds, 'executeCommand').mockImplementation(async (...args: unknown[]) => {
-      reloadCmds.push(args);
-      return undefined;
-    });
-    createdQps[0].selectedItems = [createdQps[0].items[0]];
-    createdQps[0]._accept.fire();
+    remoteInstances[0].list.mockClear();
+    wv.send({ type: 'reload' });
     await vi.waitFor(() => {
-      expect(reloadCmds).toContainEqual(['teamSftp.search', 'app/themes']);
+      expect(remoteInstances[0].list).toHaveBeenCalledWith('app/themes', { needStat: false, checkDir: true });
     });
+    expect(wv.lastState()?.startDir).toBe('app/themes');
 
-    // 2. Trigger from Explorer folder Uri
+    // 2. Trigger from Explorer folder Uri (uses cached list after reload completes)
+    await vi.waitFor(() => expect(wv.lastState()?.status).toBe('ready'));
+    wv.send({ type: 'clearScope' });
+    await vi.waitFor(() => expect(wv.lastState()?.startDir).toBe(''));
     const localSub = join(h.dir, 'app', 'themes');
     await mkdir(localSub, { recursive: true });
     await h.commands.get('teamSftp.searchInFolder')!(vscode.Uri.file(localSub));
-    expect(createdQps[1].placeholder).toBe('ค้นหาชื่อไฟล์ใน /app/themes');
+    expect(wv.lastState()).toMatchObject({ startDir: 'app/themes', status: 'ready' });
 
     // 3. Rejects traversal via Command Palette input
     vi.spyOn(win, 'showInputBox').mockResolvedValueOnce('../outside');
@@ -877,20 +873,7 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
     SEARCH_LIMITS.maxCacheFiles = 4;
     try {
       const h = await setupWorkspace();
-      const createdQps: any[] = [];
-      vi.spyOn(win, 'createQuickPick').mockImplementation(() => {
-        const accept = new vscode.EventEmitter<void>();
-        const hide = new vscode.EventEmitter<void>();
-        const qp: any = {
-          items: [], selectedItems: [], title: '', placeholder: '', matchOnDescription: false, busy: false, visible: false,
-          onDidAccept: accept.event, onDidHide: hide.event, _accept: accept, _hide: hide,
-          show() { this.visible = true; },
-          hide() { if (!this.visible) return; this.visible = false; hide.fire(); },
-          dispose() { accept.dispose(); hide.dispose(); },
-        };
-        createdQps.push(qp);
-        return qp;
-      });
+      const wv = attachSearchWebview(h.searchView);
 
       const listed: string[] = [];
       nextRemoteImpl = {
@@ -919,24 +902,22 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
 
       const key = 'teamSftp.search:example.com:22:/var/www';
       await h.commands.get('teamSftp.search')!();
-      const qp = createdQps[0];
 
       // Paused after hitting maxFiles=3 while d1/f4.php and d2 remain
       expect(listed).toEqual(['', 'd1']);
-      expect(qp.busy).toBe(false);
-      expect(qp.title).toContain('หยุดชั่วคราวเพื่อลดภาระเซิร์ฟเวอร์');
-      expect(qp.items[0].label).toContain('ค้นหาต่อ');
+      expect(wv.lastState()).toMatchObject({ status: 'paused', canContinue: true });
+      expect(wv.lastState()?.message).toContain('หยุดชั่วคราวเพื่อลดภาระเซิร์ฟเวอร์');
       expect(h.workspaceState.get(key)).toBeUndefined(); // incomplete scan must NOT be cached
 
       // Clicking "ค้นหาต่อ" resumes from pendingFiles + remaining queue without re-listing '' or 'd1'
-      qp.selectedItems = [qp.items[0]];
-      qp._accept.fire();
+      wv.send({ type: 'continue' });
 
       await vi.waitFor(() => {
-        expect(qp.title).toBe('5 ไฟล์');
+        expect(wv.lastState()?.status).toBe('ready');
+        expect(wv.lastState()?.message).toBe('5 ไฟล์');
       });
       expect(listed).toEqual(['', 'd1', 'd2']);
-      expect(qp.items.map((i: any) => i.description)).toEqual(['', 'd1/f2.php', 'd1/f3.php', 'd1/f4.php', 'd2/f5.php', 'f1.php']);
+      expect(wv.lastState()?.items).toEqual(['d1/f2.php', 'd1/f3.php', 'd1/f4.php', 'd2/f5.php', 'f1.php']);
       // Exceeds maxCacheFiles=4, so oversized result is NOT written into workspaceState
       expect(h.workspaceState.get(key)).toBeUndefined();
     } finally {
@@ -1060,6 +1041,43 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
     await h.commands.get('teamSftp.downloadFolder')!();
     expect(optsSeen.every(o => o.cancellable === true)).toBe(true);
     expect(transfer.fetchRemote).not.toHaveBeenCalled();
+    expect(win.showInformationMessage).toHaveBeenCalledWith('Team SFTP: ยกเลิกการดาวน์โหลด (ดาวน์โหลดแล้ว 0/1 ไฟล์)');
+
+    // Completed folder download reports count in notification and status bar
+    vi.spyOn(win, 'withProgress').mockImplementation(async (_opts: any, task: any) =>
+      task({ report() {} }, { isCancellationRequested: false }),
+    );
+    vi.mocked(sync.walkRemote).mockResolvedValueOnce(new Map([['clean.txt', { mtime: 1, size: 1 }]]));
+    vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('ดาวน์โหลด');
+    await h.commands.get('teamSftp.downloadFolder')!();
+    expect(win.showInformationMessage).toHaveBeenCalledWith('Team SFTP: ดาวน์โหลดเสร็จแล้ว 1/1 ไฟล์');
+    expect(win.setStatusBarMessage).toHaveBeenCalledWith('$(check) ดาวน์โหลดเสร็จแล้ว 1/1 ไฟล์', 5000);
+  });
+
+  it('downloadFolder never overwrites local edits made since the last sync', async () => {
+    const h = await setupWorkspace();
+    const bases = new BaseStore(join(h.storageDir, 'bases', sha1(Buffer.from('example.com:22:/var/www'))));
+    await writeFile(join(h.dir, 'edited.ts'), 'my work');
+    await bases.set('edited.ts', { mtime: 1, size: 3 }, Buffer.from('old'));
+    await writeFile(join(h.dir, 'clean.ts'), 'old');
+    await bases.set('clean.ts', { mtime: 1, size: 3 }, Buffer.from('old'));
+    await writeFile(join(h.dir, 'nobase.ts'), 'local only');
+
+    vi.mocked(sync.walkRemote).mockResolvedValueOnce(new Map([
+      ['edited.ts', { mtime: 2, size: 4 }],
+      ['clean.ts', { mtime: 2, size: 4 }],
+      ['nobase.ts', { mtime: 2, size: 4 }],
+    ]));
+    vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('ดาวน์โหลด');
+    vi.mocked(ui.writeLocal).mockClear();
+    await h.commands.get('teamSftp.downloadFolder')!();
+
+    const written = vi.mocked(ui.writeLocal).mock.calls.map(c => c[1]).sort();
+    expect(written).toEqual(['clean.ts', 'nobase.ts']);
+    expect(win.showWarningMessage).toHaveBeenCalledWith(
+      expect.stringContaining('ข้าม/ไม่สำเร็จ 1'),
+      expect.objectContaining({ detail: expect.stringContaining('edited.ts: มีการแก้ในเครื่องที่ยังไม่ได้อัปโหลด') }),
+    );
   });
 });
 

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1E40AF"/>
+      <stop offset="1" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="unit" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <path d="M8 64a56 56 0 0 1 56-56h128a56 56 0 0 1 56 56v24c-72 28-168 28-240 0z" fill="#fff" opacity=".07"/>
+
+  <!-- server stack (same shape as the activity-bar icon) -->
+  <rect x="44" y="56" width="168" height="60" rx="16" fill="url(#unit)"/>
+  <rect x="44" y="132" width="168" height="60" rx="16" fill="url(#unit)"/>
+  <circle cx="74" cy="86" r="9" fill="#10B981"/>
+  <circle cx="74" cy="162" r="9" fill="#10B981"/>
+  <rect x="100" y="79" width="84" height="14" rx="7" fill="#93C5FD"/>
+  <rect x="100" y="155" width="40" height="14" rx="7" fill="#93C5FD"/>
+
+  <!-- safe-upload badge -->
+  <circle cx="186" cy="186" r="42" fill="#16A34A" stroke="#fff" stroke-width="8"/>
+  <path d="M165 187l14 14 28-29" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

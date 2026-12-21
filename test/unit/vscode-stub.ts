@@ -128,28 +128,8 @@ export const window = {
     hide() {},
     dispose() {},
   }),
-  createQuickPick: () => {
-    const accept = new EventEmitter<void>();
-    const hide = new EventEmitter<void>();
-    const qp = {
-      items: [] as unknown[],
-      selectedItems: [] as unknown[],
-      title: '',
-      placeholder: '',
-      matchOnDescription: false,
-      busy: false,
-      visible: false,
-      onDidAccept: accept.event,
-      onDidHide: hide.event,
-      _accept: accept,
-      _hide: hide,
-      show() { this.visible = true; },
-      hide() { if (!this.visible) return; this.visible = false; hide.fire(); },
-      dispose() { accept.dispose(); hide.dispose(); },
-    };
-    return qp;
-  },
   registerTreeDataProvider: (_id: string, _provider: unknown) => ({ dispose() {} }),
+  registerWebviewViewProvider: (_id: string, _provider: unknown, _opts?: unknown) => ({ dispose() {} }),
   withProgress: async <T>(
     _opts: unknown,
     task: (progress: { report: (v: unknown) => void }, token: { isCancellationRequested: boolean }) => Promise<T>,
