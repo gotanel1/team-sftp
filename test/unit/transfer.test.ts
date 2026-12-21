@@ -6,7 +6,7 @@ import { BaseStore } from '../../src/baseStore';
 import { sha1 } from '../../src/conflict';
 import { writeMeta } from '../../src/meta';
 import type { Remote, RemoteFs } from '../../src/remote';
-import { type Ctx, fetchRemote, saveLocal } from '../../src/transfer';
+import { type Ctx, VERIFY_MAX_BYTES, fetchRemote, forceUpload, saveLocal, tryUpload } from '../../src/transfer';
 
 const dirs: string[] = [];
 const ctx = async (): Promise<Ctx> => {
@@ -88,5 +88,84 @@ describe('writeMeta', () => {
 
     await expect(writeMeta(r, 'index.php', { hash: 'h1', user: 'A', time: 1 })).resolves.toBeUndefined();
     expect(vi.mocked(r.writeFile).mock.calls.map(c => c[0])).toEqual(['.sftp-meta/.htaccess', '.sftp-meta/index.php.json']);
+  });
+});
+
+
+/** เซิร์ฟเวอร์ในหน่วยความจำ: mtime ละเอียดแค่วินาทีเหมือน SFTP/FTP จริง */
+function memRemote(files: Record<string, { data: string; mtime: number; size?: number }>) {
+  const store = new Map(Object.entries(files).map(([k, v]) => [k, { data: Buffer.from(v.data), mtime: v.mtime, size: v.size }]));
+  const missing = () => Object.assign(new Error('No such file'), { code: 2 });
+  const remote = {
+    stat: vi.fn(async (rel: string) => { const f = store.get(rel); return f && { mtime: f.mtime, size: f.size ?? f.data.length }; }),
+    get: vi.fn(async (rel: string) => { const f = store.get(rel); if (!f) throw missing(); return Buffer.from(f.data); }),
+    putAtomic: vi.fn(async (rel: string, data: Buffer, before: () => Promise<void>) => {
+      await before();
+      store.set(rel, { data: Buffer.from(data), mtime: 2000, size: undefined });
+      return { mtime: 2000, size: data.length };
+    }),
+    writeFile: vi.fn(async (rel: string, data: Buffer) => { store.set(rel, { data: Buffer.from(data), mtime: 2000, size: undefined }); }),
+    delete: vi.fn(async (rel: string) => { store.delete(rel); }),
+    list: vi.fn(async () => []),
+    end: vi.fn(async () => {}),
+  };
+  return { remote, store, content: (rel: string) => store.get(rel)?.data.toString() };
+}
+
+describe('tryUpload: same-second edits (SFTP/FTP mtime is whole seconds)', () => {
+  it('someone saved a same-size file in the same second without meta → conflict, their work is kept', async () => {
+    const c = await ctx();
+    await c.bases.set('a.php', { mtime: 1000, size: 5 }, Buffer.from('hello'));
+    // FileZilla แก้เป็น HELLO: ขนาดเท่าเดิม วินาทีเดียวกัน ไม่มี meta → stat ดูเหมือนไม่เปลี่ยน
+    const m = memRemote({ 'a.php': { data: 'HELLO', mtime: 1000 } });
+    c.remote = m.remote as unknown as Remote;
+    const r = await tryUpload(c, 'a.php', Buffer.from('mine!'));
+    expect(r).toMatchObject({ kind: 'conflict', decision: { reason: 'changed' } });
+    expect((r as any).remoteContent?.toString()).toBe('HELLO');
+    expect(m.content('a.php')).toBe('HELLO');
+  });
+
+  it('nothing changed → uploads, reading the file once to confirm before rename', async () => {
+    const c = await ctx();
+    await c.bases.set('a.php', { mtime: 1000, size: 5 }, Buffer.from('hello'));
+    const m = memRemote({ 'a.php': { data: 'hello', mtime: 1000 } });
+    c.remote = m.remote as unknown as Remote;
+    expect(await tryUpload(c, 'a.php', Buffer.from('mine!'))).toEqual({ kind: 'uploaded' });
+    expect(m.content('a.php')).toBe('mine!');
+    expect(m.remote.get.mock.calls.filter(([rel]) => rel === 'a.php')).toHaveLength(1);
+  });
+
+  it('file deleted right before rename → treated as a race, then reported as deleted', async () => {
+    const c = await ctx();
+    await c.bases.set('a.php', { mtime: 1000, size: 5 }, Buffer.from('hello'));
+    const m = memRemote({ 'a.php': { data: 'hello', mtime: 1000 } });
+    const realGet = m.remote.get.getMockImplementation()!;
+    // ลบตอนที่ commit อ่านเนื้อหามาเทียบ (หลัง stat ใน beforeRename ผ่านแล้ว)
+    m.remote.putAtomic.mockImplementationOnce(async (rel: string, data: Buffer, before: () => Promise<void>) => {
+      m.remote.get.mockImplementation(async (r: string) => { if (r === 'a.php') m.store.delete('a.php'); return realGet(r); });
+      await before();
+      throw new Error('unreachable: before() must reject');
+    });
+    c.remote = m.remote as unknown as Remote;
+    expect(await tryUpload(c, 'a.php', Buffer.from('mine!'))).toMatchObject({ kind: 'conflict', decision: { reason: 'deleted' } });
+  });
+
+  it('files over the size limit keep the stat-only check (no extra download)', async () => {
+    const c = await ctx();
+    const big = VERIFY_MAX_BYTES + 1;
+    await c.bases.set('big.zip', { mtime: 1000, size: big }, Buffer.from('zip'));
+    const m = memRemote({ 'big.zip': { data: 'zip', mtime: 1000, size: big } });
+    c.remote = m.remote as unknown as Remote;
+    expect(await tryUpload(c, 'big.zip', Buffer.from('new'))).toEqual({ kind: 'uploaded' });
+    expect(m.remote.get.mock.calls.filter(([rel]) => rel === 'big.zip')).toHaveLength(0);
+  });
+
+  it('forceUpload (user chose Overwrite) does not compare content', async () => {
+    const c = await ctx();
+    const m = memRemote({ 'a.php': { data: 'HELLO', mtime: 1000 } });
+    c.remote = m.remote as unknown as Remote;
+    expect(await forceUpload(c, 'a.php', Buffer.from('mine!'))).toEqual({ kind: 'uploaded' });
+    expect(m.content('a.php')).toBe('mine!');
+    expect(m.remote.get.mock.calls.filter(([rel]) => rel === 'a.php')).toHaveLength(0);
   });
 });

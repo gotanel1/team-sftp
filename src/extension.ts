@@ -446,8 +446,9 @@ export function activate(context: vscode.ExtensionContext) {
       return searchView!.openSearch(dir);
     }),
 
-    vscode.commands.registerCommand('teamSftp.openRemote', (rel: string) =>
-      run(async a => {
+    vscode.commands.registerCommand('teamSftp.openRemote', (rel: unknown) =>
+      // ไม่ใช่ path (เช่น keybinding/extension อื่นส่ง Uri หรือ object มา): ไม่ทำอะไร แทนที่จะโชว์ error ของ Node
+      typeof rel !== 'string' || !rel ? undefined : run(async a => {
         const uri = uriOf(rel);
         // rel มาจาก tree แต่คำสั่งนี้เรียกจากที่อื่นได้ ต้องอยู่ในโปรเจกต์และไม่ถูก ignore
         if (relOf(uri) !== rel || a.ignored(rel)) throw new Error(`เปิด ${rel} ไม่ได้`);

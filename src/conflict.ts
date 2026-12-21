@@ -18,8 +18,8 @@ export function isRemoteChanged(base: Base, remote: FileStat, meta?: Meta): bool
 
 export function decide({ base, remote, meta, remoteHash, localHash }: DecideInput): Decision {
   if (!remote) return base ? { kind: 'conflict', reason: 'deleted' } : { kind: 'upload' };
-  if (base && !isRemoteChanged(base, remote, meta)) return { kind: 'upload' };
-  if (remoteHash === undefined) return { kind: 'needHash' };
+  // มีเนื้อหาจริงแล้วตัดสินจาก hash เสมอ: stat ของ SFTP/FTP ละเอียดแค่วินาที แก้ในวินาทีเดียวกันโดยขนาดเท่าเดิม stat จะดูเหมือนเดิม
+  if (remoteHash === undefined) return base && !isRemoteChanged(base, remote, meta) ? { kind: 'upload' } : { kind: 'needHash' };
   if (remoteHash === localHash || remoteHash === base?.hash) return { kind: 'upload' };
   // meta บอกชื่อได้เฉพาะเมื่อตรงกับไฟล์จริง ไม่งั้นมีคนแก้นอก extension
   const who = meta && meta.hash === remoteHash ? { user: meta.user, time: meta.time } : {};

@@ -11,9 +11,13 @@ export type ConflictResult = { kind: 'conflict'; decision: Conflict; remoteStat?
 export type UploadResult = { kind: 'uploaded'; metaFailed?: boolean } | ConflictResult;
 
 const MAX_ATTEMPTS = 3;
+/** ไฟล์ไม่เกินขนาดนี้ เทียบเนื้อหาจริงก่อน rename (ดาวน์โหลดเพิ่ม 1 ครั้ง): stat อย่างเดียวพลาดการแก้ในวินาทีเดียวกันที่ขนาดไม่เปลี่ยน */
+export const VERIFY_MAX_BYTES = 1024 * 1024;
+const isMissing = (e: any) => e?.code === 2 || e?.code === 'ENOENT' || e?.code === 550; // ตามสัญญา RemoteFs.get
 const busy = (rel: string) => new Error(`${rel} ถูกเปลี่ยนบนเซิร์ฟเวอร์ตลอดเวลา ลองใหม่ภายหลัง`);
 
 export async function tryUpload(ctx: Ctx, rel: string, local: Buffer): Promise<UploadResult> {
+  let raced = false;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const base = await ctx.bases.get(rel);
     const remoteStat = await ctx.remote.stat(rel);
@@ -21,7 +25,8 @@ export async function tryUpload(ctx: Ctx, rel: string, local: Buffer): Promise<U
     const localHash = sha1(local);
     let d = decide({ base, remote: remoteStat, meta, localHash });
     let remoteContent: Buffer | undefined;
-    if (d.kind === 'needHash') {
+    // ชน RaceError รอบก่อน: stat อาจเหมือนเดิมทั้งที่เนื้อหาเปลี่ยนแล้ว ต้องดูเนื้อหาจริง ไม่งั้นชนซ้ำจนครบรอบแทนที่จะเจอ conflict
+    if (d.kind === 'needHash' || (raced && remoteStat && remoteStat.size <= VERIFY_MAX_BYTES)) {
       remoteContent = await ctx.remote.get(rel);
       d = decide({ base, remote: remoteStat, meta, localHash, remoteHash: sha1(remoteContent) });
     }
@@ -32,20 +37,31 @@ export async function tryUpload(ctx: Ctx, rel: string, local: Buffer): Promise<U
       await ctx.bases.set(rel, remoteStat, remoteContent);
       return { kind: 'uploaded' };
     }
+    // เนื้อหาที่เราตัดสินใจทับ: ตอน rename บนเซิร์ฟเวอร์ต้องยังเป็นอันนี้
+    const expectedHash = remoteContent ? sha1(remoteContent) : remoteStat ? base?.hash : undefined;
     try {
-      return await commit(ctx, rel, local, remoteStat);
+      return await commit(ctx, rel, local, remoteStat, expectedHash);
     } catch (e) {
       if (!(e instanceof RaceError)) throw e; // RaceError: ตรวจใหม่ทั้งหมด
+      raced = true;
     }
   }
   throw busy(rel);
 }
 
-/** อัปโหลดจริง: ถ้าไฟล์บนเซิร์ฟเวอร์ไม่ตรงกับ expected ตอนจะ rename จะโยน RaceError */
-export async function commit(ctx: Ctx, rel: string, local: Buffer, expected: FileStat | undefined): Promise<UploadResult> {
+/**
+ * อัปโหลดจริง: ถ้าไฟล์บนเซิร์ฟเวอร์ไม่ตรงกับ expected ตอนจะ rename จะโยน RaceError
+ * expectedHash (ไม่ใส่ = เขียนทับโดยตั้งใจ): ไฟล์เล็กเทียบเนื้อหาจริงด้วย เพราะ stat เหมือนเดิมได้ทั้งที่เนื้อหาเปลี่ยน
+ */
+export async function commit(ctx: Ctx, rel: string, local: Buffer, expected: FileStat | undefined, expectedHash?: string): Promise<UploadResult> {
+  const raced = () => new RaceError(`${rel} เปลี่ยนระหว่างอัปโหลด`);
   const stat = await ctx.remote.putAtomic(rel, local, async () => {
     const now = await ctx.remote.stat(rel);
-    if (now?.mtime !== expected?.mtime || now?.size !== expected?.size) throw new RaceError(`${rel} เปลี่ยนระหว่างอัปโหลด`);
+    if (now?.mtime !== expected?.mtime || now?.size !== expected?.size) throw raced();
+    if (expectedHash && now && now.size <= VERIFY_MAX_BYTES) {
+      const current = await ctx.remote.get(rel).catch(e => { throw isMissing(e) ? raced() : e; });
+      if (sha1(current) !== expectedHash) throw raced();
+    }
   });
   // stat หลัง rename: มีคนเขียนแทรกได้ในช่วงสั้นๆ นี้ เช่นเดียวกับช่วง stat→rename ที่ยอมรับอยู่แล้ว
   await ctx.bases.set(rel, stat, local);

@@ -741,6 +741,16 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
     expect(win.showTextDocument).not.toHaveBeenCalled();
   });
 
+  it('openRemote ignores arguments that are not a path instead of showing a raw Node error', async () => {
+    const h = await setupWorkspace();
+    vi.mocked(ui.downloadFlow).mockClear();
+    for (const junk of [undefined, null, 42, '', {}, [], vscode.Uri.file(join(h.dir, 'a.php'))]) {
+      await h.commands.get('teamSftp.openRemote')!(junk);
+    }
+    expect(ui.downloadFlow).not.toHaveBeenCalled();
+    expect(win.showErrorMessage).not.toHaveBeenCalled();
+  });
+
   function attachSearchWebview(searchView: any) {
     const receive = new vscode.EventEmitter<unknown>();
     const disposeEvt = new vscode.EventEmitter<void>();

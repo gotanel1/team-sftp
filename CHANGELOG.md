@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.6
+
+- **Fixed: an upload could overwrite a teammate's change made in the same second.** SFTP/FTP report file times in whole seconds, so a same-size edit within that second looked unchanged. For files up to 1 MB, Team SFTP now reads the server copy right before replacing it and compares the content; if it differs you get the usual conflict instead of a silent overwrite. This costs one extra download per upload of such files. Larger files keep the time-and-size check.
+- **Fixed: a pasted URL with `%5C` (`\`) in the Filter box could slip `..\` past the path check.** It was still blocked before reaching the server; now it is rejected up front.
+- **Fixed: `teamSftp.openRemote` showed a raw Node.js error** when another extension or keybinding called it without a file path. It now does nothing.
+
 ## 0.4.5
 
 - **Filter by pasted path.** The Filter box accepts paths like `products/acrylic/index.php`, `/products/...`, the full server path, a site URL, or a local path. A path not yet in the saved file list (list paused at its limit, or file added later) is checked on the server directly and still shown in Remote Explorer.

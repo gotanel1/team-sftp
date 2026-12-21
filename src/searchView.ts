@@ -73,13 +73,15 @@ export function filterSearchFiles(
  * ไม่ใช่ path (ไม่มี / หรือมีช่องว่าง) หรือชี้ออกนอกโปรเจกต์ → undefined
  */
 export function pathFromQuery(query: string, remotePath: string): string | undefined {
-  let q = query.trim().replace(/\\/g, '/');
-  if (!q.includes('/') || /\s/.test(q)) return undefined;
+  let q = query.trim();
+  if (/\s/.test(q)) return undefined; // มีช่องว่าง = ค้นหลายคำ ไม่ใช่ path (%20 ใน URL ยังได้)
   const url = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(q);
   if (url) {
     q = q.slice(url[0].length).replace(/[?#].*$/, '');
     try { q = decodeURIComponent(q); } catch { /* ใช้ตามที่พิมพ์ */ }
   }
+  q = q.replace(/\\/g, '/'); // หลัง decode: %5C ต้องกลายเป็นตัวแบ่ง path ด้วย ไม่งั้น ..\ หลุดการเช็ก ..
+  if (!q.includes('/')) return undefined;
   const root = remotePath.replace(/\/+$/, '');
   if (root && (q === root || q.startsWith(`${root}/`))) q = q.slice(root.length);
   q = q.replace(/^(\.?\/)+/, '');

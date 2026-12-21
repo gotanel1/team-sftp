@@ -243,5 +243,8 @@ describe('pathFromQuery', () => {
     expect(pathFromQuery('products/../../etc/passwd', '/var/www')).toBeUndefined();
     expect(pathFromQuery('products//index.php', '/var/www')).toBeUndefined();
     expect(pathFromQuery('/', '/var/www')).toBeUndefined();
+    // พบจาก monkey test: %5C (\) ใน URL ต้องเป็นตัวแบ่ง path ไม่งั้น ..\ หลุดการเช็ก
+    expect(pathFromQuery('https://s.com/a%5C..%5C..%5Cetc/passwd', '/var/www')).toBeUndefined();
+    expect(pathFromQuery('https://s.com/a%5Cb.php', '/var/www')).toBe('a/b.php');
   });
 });
