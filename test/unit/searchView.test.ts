@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
-import { RemoteSearchView, filterSearchFiles } from '../../src/searchView';
+import { RemoteSearchView, filterSearchFiles, pathFromQuery } from '../../src/searchView';
 import type { Config } from '../../src/config';
 import type { RemoteEntry } from '../../src/remote';
 import type { AppRunner } from '../../src/remoteExplorer';
 import type { App } from '../../src/ui';
 
-function makeHarness(listImpl: (dir: string) => Promise<RemoteEntry[]>, opts?: { failRun?: boolean; ignored?: (rel: string) => boolean }) {
+function makeHarness(
+  listImpl: (dir: string) => Promise<RemoteEntry[]>,
+  opts?: { failRun?: boolean; ignored?: (rel: string) => boolean; stat?: (rel: string) => Promise<{ mtime: number; size: number } | undefined> },
+) {
   const cfg: Config = {
     protocol: 'sftp',
     secure: true,
@@ -31,7 +34,8 @@ function makeHarness(listImpl: (dir: string) => Promise<RemoteEntry[]>, opts?: {
     },
   } as unknown as vscode.ExtensionContext;
   const list = vi.fn(listImpl);
-  const app = { cfg, ctx: { remote: { list } }, ignored } as unknown as App;
+  const stat = vi.fn(opts?.stat ?? (async () => undefined));
+  const app = { cfg, ctx: { remote: { list, stat } }, ignored } as unknown as App;
   const runSpy = vi.fn();
   const run: AppRunner = async fn => {
     runSpy();
@@ -68,6 +72,7 @@ function makeHarness(listImpl: (dir: string) => Promise<RemoteEntry[]>, opts?: {
     view,
     wsMap,
     list,
+    stat,
     run: runSpy,
     posted,
     webviewView,
@@ -120,7 +125,7 @@ describe('RemoteSearchView', () => {
     // Typing filters locally and clicking an item opens it via teamSftp.openRemote
     const execSpy = vi.spyOn(vscode.commands, 'executeCommand').mockResolvedValue(undefined);
     h.send({ type: 'query', value: 'header' });
-    expect(h.lastState()).toMatchObject({ items: ['app/header.php'], totalMatches: 1, totalFiles: 2 });
+    await vi.waitFor(() => expect(h.lastState()).toMatchObject({ items: ['app/header.php'], totalMatches: 1, totalFiles: 2 }));
 
     h.send({ type: 'open', rel: 'app/header.php' });
     expect(execSpy).toHaveBeenCalledWith('teamSftp.openRemote', 'app/header.php');
@@ -171,15 +176,72 @@ describe('RemoteSearchView', () => {
     expect(h.filters.at(-1)).toBeUndefined();
 
     h.send({ type: 'query', value: 'header' });
-    expect(h.filters.at(-1)).toEqual(['app/header.php']);
+    await vi.waitFor(() => expect(h.filters.at(-1)).toEqual(['app/header.php']));
     h.send({ type: 'query', value: 'nomatch' });
-    expect(h.filters.at(-1)).toEqual([]);
+    await vi.waitFor(() => expect(h.filters.at(-1)).toEqual([]));
     h.send({ type: 'query', value: '  ' });
-    expect(h.filters.at(-1)).toBeUndefined();
+    await vi.waitFor(() => expect(h.filters.at(-1)).toBeUndefined());
 
     h.send({ type: 'query', value: 'index' });
+    await vi.waitFor(() => expect(h.filters.at(-1)).toEqual(['src/index.ts']));
     h.view.reset(); // config เปลี่ยน: รายการเก่าใช้ไม่ได้
     expect(h.filters.at(-1)).toBeUndefined();
     h.view.dispose();
+  });
+
+  it('finds a pasted path even when the saved file list does not have it, by asking the server for that one file', async () => {
+    const h = makeHarness(async () => [], {
+      stat: async rel => (rel === 'products/acrylic/index.php' ? { mtime: 1, size: 1 } : undefined),
+    });
+    // รายการที่เก็บไว้เก่า/ยังอ่านไม่ครบ: ไม่มีไฟล์ใหม่ใน products/acrylic
+    h.wsMap.set('teamSftp.search:example.com:22:/var/www', { files: ['index.php', 'products/wood/index.php'], at: 1000 });
+    h.send({ type: 'ready' });
+    await vi.waitFor(() => expect(h.lastState()?.status).toBe('ready'));
+
+    h.send({ type: 'query', value: 'https://shop.example.com/products/acrylic/index.php?x=1' });
+    await vi.waitFor(() => expect(h.lastState()).toMatchObject({ items: ['products/acrylic/index.php'], totalMatches: 1 }));
+    expect(h.stat).toHaveBeenCalledWith('products/acrylic/index.php');
+    expect(h.filters.at(-1)).toEqual(['products/acrylic/index.php']);
+
+    // อยู่ในรายการแล้ว: ไม่ถามเซิร์ฟเวอร์ ไม่ซ้ำ และไม่ไปตรงกับ index.php ที่ root
+    h.stat.mockClear();
+    h.send({ type: 'query', value: '/var/www/products/wood/index.php' });
+    await vi.waitFor(() => expect(h.lastState()?.items).toEqual(['products/wood/index.php']));
+    await new Promise(r => setTimeout(r, 350));
+    expect(h.stat).not.toHaveBeenCalled();
+
+    // ชื่อไฟล์ธรรมดา ไม่ใช่ path: ไม่ถามเซิร์ฟเวอร์
+    h.send({ type: 'query', value: 'index' });
+    await new Promise(r => setTimeout(r, 350));
+    expect(h.stat).not.toHaveBeenCalled();
+
+    // path ที่ไม่มีบนเซิร์ฟเวอร์: ไม่มีผล
+    h.send({ type: 'query', value: 'products/nope.php' });
+    await vi.waitFor(() => expect(h.stat).toHaveBeenCalledWith('products/nope.php'));
+    expect(h.lastState()?.items).toEqual([]);
+    h.view.dispose();
+  });
+});
+
+describe('pathFromQuery', () => {
+  it('turns server paths, URLs, leading slashes and backslashes into a project path', () => {
+    const root = '/var/www';
+    expect(pathFromQuery('products/acrylic/index.php', root)).toBe('products/acrylic/index.php');
+    expect(pathFromQuery('/products/acrylic/index.php', root)).toBe('products/acrylic/index.php');
+    expect(pathFromQuery('  ./products/acrylic/index.php ', root)).toBe('products/acrylic/index.php');
+    expect(pathFromQuery('products\\acrylic\\index.php', root)).toBe('products/acrylic/index.php');
+    expect(pathFromQuery('/var/www/products/acrylic/index.php', root)).toBe('products/acrylic/index.php');
+    expect(pathFromQuery('https://shop.com/products/acrylic/index.php?id=2#top', root)).toBe('products/acrylic/index.php');
+    expect(pathFromQuery('http://shop.com/products/my%20file.php', root)).toBe('products/my file.php');
+    expect(pathFromQuery('products/', root)).toBe('products/');
+    expect(pathFromQuery('/var/www-old/a.php', root)).toBe('var/www-old/a.php'); // ไม่ใช่ root ของโปรเจกต์: ตัดแค่ / นำหน้า
+  });
+
+  it('ignores plain names, phrases and paths that climb out of the project', () => {
+    expect(pathFromQuery('index.php', '/var/www')).toBeUndefined();
+    expect(pathFromQuery('acrylic index', '/var/www')).toBeUndefined();
+    expect(pathFromQuery('products/../../etc/passwd', '/var/www')).toBeUndefined();
+    expect(pathFromQuery('products//index.php', '/var/www')).toBeUndefined();
+    expect(pathFromQuery('/', '/var/www')).toBeUndefined();
   });
 });

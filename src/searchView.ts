@@ -6,6 +6,7 @@ import type { AppRunner } from './remoteExplorer';
 
 export const SEARCH_LIMITS = { maxFiles: 5000, maxDirs: 500, maxCacheFiles: 20_000 };
 export const MAX_RENDERED_RESULTS = 200;
+export const PATH_LOOKUP_DELAY_MS = 300;
 
 export type CachedConfigGetter = () => Promise<{ cfg: Config; ignored: (rel: string) => boolean } | null>;
 
@@ -67,6 +68,25 @@ export function filterSearchFiles(
   return { items: matched.slice(0, limit).map(m => m.rel), totalMatches: matched.length };
 }
 
+/**
+ * แปลงสิ่งที่วางมาเป็น path ไฟล์ในโปรเจกต์: path บนเซิร์ฟเวอร์ (/var/www/...), URL ของเว็บ, `/products/...`, `products\\...`
+ * ไม่ใช่ path (ไม่มี / หรือมีช่องว่าง) หรือชี้ออกนอกโปรเจกต์ → undefined
+ */
+export function pathFromQuery(query: string, remotePath: string): string | undefined {
+  let q = query.trim().replace(/\\/g, '/');
+  if (!q.includes('/') || /\s/.test(q)) return undefined;
+  const url = /^[a-z][a-z0-9+.-]*:\/\/[^/]*/i.exec(q);
+  if (url) {
+    q = q.slice(url[0].length).replace(/[?#].*$/, '');
+    try { q = decodeURIComponent(q); } catch { /* ใช้ตามที่พิมพ์ */ }
+  }
+  const root = remotePath.replace(/\/+$/, '');
+  if (root && (q === root || q.startsWith(`${root}/`))) q = q.slice(root.length);
+  q = q.replace(/^(\.?\/)+/, '');
+  if (!q || q.split('/').some((seg, i, all) => seg === '..' || seg === '.' || (seg === '' && i < all.length - 1))) return undefined;
+  return q;
+}
+
 export class RemoteSearchView implements vscode.WebviewViewProvider, vscode.Disposable {
   static readonly viewId = 'teamSftp.searchView';
 
@@ -78,6 +98,10 @@ export class RemoteSearchView implements vscode.WebviewViewProvider, vscode.Disp
   private pendingFocus = false;
 
   private query = '';
+  private querySeq = 0;
+  private pathRel?: string; // query ที่เป็น path แปลงเป็น path ในโปรเจกต์แล้ว
+  private direct?: string; // ไฟล์ตาม path ที่เจอบนเซิร์ฟเวอร์ แม้ยังไม่อยู่ในรายการที่อ่านไว้
+  private lookingUp?: string;
   private startDir = '';
   private status: SearchStateSnapshot['status'] = 'idle';
   private message = '';
@@ -120,7 +144,11 @@ export class RemoteSearchView implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   snapshot(): SearchStateSnapshot {
-    const { items, totalMatches } = filterSearchFiles(this.files, this.query);
+    let { items, totalMatches } = filterSearchFiles(this.files, this.pathRel ?? this.query);
+    if (this.direct && !this.files.includes(this.direct)) {
+      items = [this.direct, ...items].slice(0, MAX_RENDERED_RESULTS);
+      totalMatches++;
+    }
     return {
       query: this.query,
       startDir: this.startDir,
@@ -153,6 +181,8 @@ export class RemoteSearchView implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private resetScanState(status: SearchStateSnapshot['status'] = 'idle', message = '') {
+    this.direct = undefined;
+    void this.lookupPath(this.querySeq); // รายการใหม่อาจยังอ่านไม่ถึงไฟล์นั้น: ถามเซิร์ฟเวอร์อีกรอบ
     this.status = status;
     this.message = message;
     this.files = [];
@@ -383,6 +413,41 @@ export class RemoteSearchView implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  private async toRel(query: string): Promise<string | undefined> {
+    const q = query.trim();
+    if (/^[a-z]:[\\/]/i.test(q)) return this.deps.relOf(vscode.Uri.file(q)); // path ในเครื่อง (Copy Path ของ VS Code)
+    let remotePath = '';
+    try {
+      remotePath = (await this.deps.getCachedConfig())?.cfg.remotePath ?? '';
+    } catch {
+      // config เสีย: ยังตัด / นำหน้าและ URL ได้
+    }
+    return pathFromQuery(q, remotePath);
+  }
+
+  /** path ที่พิมพ์ไม่อยู่ในรายการที่อ่านไว้ (ยังอ่านไม่ถึง หรือเพิ่งสร้างหลังเก็บรายการ): ถามเซิร์ฟเวอร์ตรงๆ ไฟล์เดียว */
+  private async lookupPath(seq: number): Promise<void> {
+    const rel = this.pathRel;
+    if (!rel || rel.endsWith('/') || this.files.includes(rel)) return;
+    if (this.startDir && !rel.startsWith(`${this.startDir}/`)) return;
+    const key = `${seq}:${this.startDir}:${rel}`;
+    if (this.lookingUp === key) return;
+    this.lookingUp = key;
+    let found;
+    try {
+      await new Promise(r => setTimeout(r, PATH_LOOKUP_DELAY_MS)); // รอพิมพ์จบ ไม่ stat ทุกตัวอักษร
+      if (seq !== this.querySeq || this.disposed) return;
+      found = await this.deps.run(async a =>
+        a.ignored(rel) || this.deps.relOf(this.deps.uriOf(rel)) !== rel ? undefined : a.ctx.remote.stat(rel),
+      );
+    } finally {
+      if (this.lookingUp === key) this.lookingUp = undefined;
+    }
+    if (seq !== this.querySeq || this.disposed || !found || this.files.includes(rel)) return;
+    this.direct = rel;
+    this.postState();
+  }
+
   private async onMessage(msg: unknown): Promise<void> {
     if (!msg || typeof msg !== 'object') return;
     const m = msg as Record<string, unknown>;
@@ -396,6 +461,11 @@ export class RemoteSearchView implements vscode.WebviewViewProvider, vscode.Disp
       case 'query': {
         if (typeof m.value !== 'string') return;
         this.query = m.value;
+        const seq = ++this.querySeq;
+        this.direct = undefined;
+        this.pathRel = await this.toRel(m.value);
+        if (seq !== this.querySeq || this.disposed) return;
+        void this.lookupPath(seq);
         if (this.status === 'idle' && this.cacheLoads === 0 && m.value.trim()) {
           const id = this.scanId;
           const loaded = await this.tryLoadCache(id);
@@ -559,7 +629,7 @@ function renderSearchHtml(nonce: string): string {
 </head>
 <body>
   <div class="search-row">
-    <input id="q" type="search" placeholder="กรองไฟล์ใน Remote Explorer" aria-label="กรองไฟล์ใน Remote Explorer" autocomplete="off" spellcheck="false" />
+    <input id="q" type="search" placeholder="กรองชื่อไฟล์ หรือวาง path" aria-label="กรองไฟล์ใน Remote Explorer" autocomplete="off" spellcheck="false" />
     <button id="toggleBtn" class="icon-btn" type="button" title="โหลดรายการไฟล์ใหม่" aria-label="โหลดรายการไฟล์ใหม่"></button>
   </div>
   <div id="scope" class="scope">
@@ -605,7 +675,7 @@ function renderSearchHtml(nonce: string): string {
       if (state.query && !input.value) input.value = state.query;
     }
     const scanning = state.status === 'scanning';
-    input.placeholder = state.startDir ? 'กรองไฟล์ใน /' + state.startDir : 'กรองไฟล์ใน Remote Explorer';
+    input.placeholder = state.startDir ? 'กรองไฟล์ใน /' + state.startDir : 'กรองชื่อไฟล์ หรือวาง path';
     toggleBtn.innerHTML = scanning ? ICON_STOP : ICON_RELOAD;
     toggleBtn.title = scanning ? 'หยุดอ่านรายการไฟล์' : 'โหลดรายการไฟล์ใหม่';
     toggleBtn.setAttribute('aria-label', toggleBtn.title);

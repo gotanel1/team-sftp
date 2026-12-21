@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.5
+
+- **Filter by pasted path.** The Filter box accepts paths like `products/acrylic/index.php`, `/products/...`, the full server path, a site URL, or a local path. A path not yet in the saved file list (list paused at its limit, or file added later) is checked on the server directly and still shown in Remote Explorer.
+
 ## 0.4.4
 
 - **New extension logo** for the Marketplace and the Extensions view.
