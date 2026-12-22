@@ -9,12 +9,12 @@ const reply = (code: number, text: string) => err(`${code} ${text}`, code); // �
 const tick = () => new Promise(res => setTimeout(res, 2));
 
 /** data socket ปลอมแบบ TLS: destroy(err) แล้ว basic-ftp จะยกเลิกงานด้วย err */
-function dataSocket(fingerprint256: string | undefined, reused = false, cipher?: unknown) {
+function dataSocket(fingerprint256: string | undefined, reused = false, ready = false) {
   return Object.assign(new EventEmitter(), {
-    destroyed: false, err: undefined as Error | undefined,
+    destroyed: false, err: undefined as Error | undefined, secureConnecting: !ready,
+    getCipher: () => ({ name: 'TLS_AES_256_GCM_SHA384' }), // มีค่าตั้งแต่ก่อน handshake เสมอ แบบเดียวกับตอน resume session จริง
     isSessionReused: () => reused,
     getPeerCertificate: () => (fingerprint256 !== undefined ? { fingerprint256 } : {}),
-    getCipher: () => cipher,
     destroy(e: Error) { this.destroyed = true; this.err = e; },
   });
 }
@@ -24,15 +24,15 @@ function setup(methods: Record<string, (...a: any[]) => any> = {}, tweak?: (c: a
   const clients: any[] = [];
   const sleep = vi.fn(async () => {});
   const r = new FtpRemote({ ...opts, ...o } as any, root, sleep, () => {
-    const c: any = { closed: false, busy: false, availableListCommands: ['LIST -a', 'LIST'], dataCert: 'AA:BB', dataCipher: undefined, ftp: { socket: { getPeerCertificate: () => ({ fingerprint256: 'AA:BB' }) } } };
+    const c: any = { closed: false, busy: false, availableListCommands: ['LIST -a', 'LIST'], dataCert: 'AA:BB', dataReady: false, ftp: { socket: { getPeerCertificate: () => ({ fingerprint256: 'AA:BB' }) } } };
     // เหมือน basic-ftp: ครั้งแรกลองหา strategy แล้วเปลี่ยน prepareTransfer เป็นตัวที่ใช้ได้
-    const strategy = async (ftp: any) => { ftp.dataSocket = c.noDataSocket ? undefined : dataSocket(c.dataCert, c.dataReused, c.dataCipher); };
+    const strategy = async (ftp: any) => { ftp.dataSocket = c.noDataSocket ? undefined : dataSocket(c.dataCert, c.dataReused, c.dataReady); };
     c.prepareTransfer = async (ftp: any) => { c.prepareTransfer = strategy; return strategy(ftp); };
     /** ส่งข้อมูลผ่าน data connection: TLS handshake เสร็จก่อน แล้วค่อยมีข้อมูล */
     c.transfer = async (onData: () => void) => {
       await c.prepareTransfer(c.ftp);
       const sock = c.ftp.dataSocket;
-      if (sock && !c.dataCipher) sock.emit('secureConnect');
+      if (sock && !c.dataReady) sock.emit('secureConnect');
       if (sock?.destroyed) throw sock.err;
       onData();
     };
@@ -393,14 +393,14 @@ describe('FtpRemote: FTPS', () => {
   });
 
   it('data connection ใช้ใบรับรองเดียวกับที่จำไว้ → ส่งข้อมูลได้ (รวมหลัง basic-ftp เปลี่ยน strategy)', async () => {
-    const { r } = setup({}, c => { c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok')))); }, { secure: true, certVerifier: () => true });
-    expect((await r.get('a')).toString()).toBe('ok');
-    expect((await r.get('a')).toString()).toBe('ok');
+    const { r } = setup({}, c => { c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok!')))); }, { secure: true, certVerifier: () => true });
+    expect((await r.get('a')).toString()).toBe('ok!');
+    expect((await r.get('a')).toString()).toBe('ok!');
   });
 
   it('data connection resume TLS session ของ control (ไม่มีใบรับรองให้ดู) → ส่งข้อมูลได้', async () => {
-    const { r } = setup({}, c => { c.dataCert = undefined; c.dataReused = true; c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok')))); }, { secure: true, certVerifier: () => true });
-    expect((await r.get('a')).toString()).toBe('ok');
+    const { r } = setup({}, c => { c.dataCert = undefined; c.dataReused = true; c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok!')))); }, { secure: true, certVerifier: () => true });
+    expect((await r.get('a')).toString()).toBe('ok!');
   });
 
   it('data connection ใบรับรองไม่ตรงหรือหาย (MITM) → ยกเลิกก่อนรับ/ส่งข้อมูล, Host denied, ไม่ retry', async () => {
@@ -423,21 +423,55 @@ describe('FtpRemote: FTPS', () => {
     expect(missing.clients[0].got).toBeUndefined();
   });
 
-  it('data connection ที่ handshake เสร็จแล้ว (getCipher() มีค่า) → ตรวจทันทีโดยไม่ต้องรอ secureConnect', async () => {
+  it('data connection ที่ handshake เสร็จแล้ว → ตรวจทันทีโดยไม่ต้องรอ secureConnect', async () => {
     const ok = setup({}, c => {
-      c.dataCipher = { name: 'TLS_AES_256_GCM_SHA384' };
+      c.dataReady = true;
       c.dataCert = 'AA:BB';
-      c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok'))));
+      c.downloadTo = vi.fn((w: any) => c.transfer(() => w.write(Buffer.from('ok!'))));
     }, { secure: true, certVerifier: () => true });
-    expect((await ok.r.get('a')).toString()).toBe('ok');
+    expect((await ok.r.get('a')).toString()).toBe('ok!');
 
     const bad = setup({}, c => {
-      c.dataCipher = { name: 'TLS_AES_256_GCM_SHA384' };
+      c.dataReady = true;
       c.dataCert = 'EV:IL';
       c.downloadTo = vi.fn((w: any) => c.transfer(() => { c.got = true; w.write(Buffer.from('evil')); }));
     }, { secure: true, certVerifier: () => true });
     await expect(bad.r.get('a')).rejects.toThrow(/Host denied/);
     expect(bad.clients[0].got).toBeUndefined();
+  });
+
+  // VS Code (BoringSSL): ระหว่างขอ resume session, getCipher() และ getPeerCertificate() คืนค่าของ session เก่าตั้งแต่ก่อน handshake
+  it('ก่อน handshake เห็นใบรับรองของ session เก่า แล้วปลายทางใช้ใบอื่น (MITM) → Host denied ก่อนรับข้อมูล', async () => {
+    const { r, clients } = setup({}, c => {
+      c.downloadTo = vi.fn(async (w: any) => {
+        await c.prepareTransfer(c.ftp);
+        const sock = c.ftp.dataSocket;
+        sock.getPeerCertificate = () => ({ fingerprint256: 'EV:IL' }); // handshake เต็มกับเครื่องปลอม
+        sock.secureConnecting = false;
+        sock.emit('secureConnect');
+        if (sock.destroyed) throw sock.err;
+        c.got = true;
+        w.write(Buffer.from('bad'));
+      });
+    }, { secure: true, certVerifier: () => true });
+    await expect(r.get('a')).rejects.toThrow(/Host denied/);
+    expect(clients[0].got).toBeUndefined();
+  });
+
+  it('getCipher() ต้องยังไม่มีค่าจนกว่า handshake จะเสร็จ (basic-ftp ใช้ตัดสินว่าเริ่มส่งได้ ไม่งั้นไฟล์ว่างอัปโหลดไม่ได้)', async () => {
+    const seen: boolean[] = [];
+    const { r } = setup({}, c => {
+      c.dataCert = 'EV:IL'; c.dataReused = true;
+      c.uploadFrom = vi.fn(async () => {
+        await c.prepareTransfer(c.ftp);
+        const sock = c.ftp.dataSocket;
+        seen.push(sock.getCipher() !== undefined);
+        sock.emit('secureConnect');
+        seen.push(sock.getCipher() !== undefined);
+      });
+    }, { secure: true, certVerifier: () => true });
+    await r.putAtomic('empty.txt', Buffer.alloc(0), async () => {});
+    expect(seen).toEqual([false, true]);
   });
 
   it('AUTH TLS ล้มเพราะเน็ต (retry ได้) → ไม่ติด tlsFailed', async () => {
@@ -509,6 +543,49 @@ describe('FtpRemote: stability (timeouts, stale reconnect, truncated download)',
     expect(clients).toHaveLength(2);
   });
 
+  it('get ได้ไม่ครบตาม SIZE → retry บน connection ใหม่ ไม่คืนไฟล์ขาด', async () => {
+    let calls = 0;
+    const { r, clients } = setup({
+      size: async () => 5,
+      downloadTo: async (w: NodeJS.WritableStream) => { w.write(Buffer.from(calls++ === 0 ? 'he' : 'hello')); },
+    });
+    expect((await r.get('a')).toString()).toBe('hello');
+    expect(clients).toHaveLength(2);
+  });
+
+  it('ส่งไฟล์นานเกิน transferMs แต่ยังเดินอยู่ → ไม่ถูกตัด และข้อมูลครบทุก byte', async () => {
+    const orig = REMOTE_TIMEOUTS.transferMs;
+    REMOTE_TIMEOUTS.transferMs = 600;
+    try {
+      const data = Buffer.alloc(9_000_000, 'abcdefg');
+      const got: Buffer[] = [];
+      const { r, clients } = setup({
+        uploadFrom: async (src: AsyncIterable<Buffer>) => { for await (const b of src) { got.push(b); await new Promise(res => setTimeout(res, 40)); } },
+      });
+      const t = Date.now();
+      await r.putAtomic('big.zip', data, async () => {});
+      expect(Date.now() - t).toBeGreaterThan(600);
+      expect(Buffer.concat(got).equals(data)).toBe(true);
+      expect(clients).toHaveLength(1);
+    } finally {
+      REMOTE_TIMEOUTS.transferMs = orig;
+    }
+  });
+
+  it('list บนเซิร์ฟเวอร์ที่ไม่มี MLSD: stat ทีละไฟล์รวมแล้วนานเกิน opMs → ยังอ่านครบ', async () => {
+    const orig = REMOTE_TIMEOUTS.opMs;
+    REMOTE_TIMEOUTS.opMs = 150;
+    try {
+      const { r, clients } = setup({ list: async () => Array.from({ length: 60 }, (_, i) => ({ name: `f${i}`, isFile: true, isDirectory: false, size: 1 })) });
+      const t = Date.now();
+      expect(await r.list('')).toHaveLength(60);
+      expect(Date.now() - t).toBeGreaterThan(150);
+      expect(clients).toHaveLength(1);
+    } finally {
+      REMOTE_TIMEOUTS.opMs = orig;
+    }
+  });
+
   it('connection เดิมที่เปิดค้างไว้เจอ 421/FIN → ต่อใหม่ทันทีโดยไม่ต้องรอ sleep', async () => {
     let calls = 0;
     const { r, clients, sleep } = setup({
@@ -531,10 +608,10 @@ describe('FtpRemote: stability (timeouts, stale reconnect, truncated download)',
     const { r, clients } = setup({
       downloadTo: async (w: NodeJS.WritableStream) => {
         if (calls++ === 0) throw reply(code, msg);
-        w.write(Buffer.from('ok'));
+        w.write(Buffer.from('ok!'));
       },
     });
-    expect((await r.get('a')).toString()).toBe('ok');
+    expect((await r.get('a')).toString()).toBe('ok!');
     expect(clients).toHaveLength(2);
     expect(clients[0].close).toHaveBeenCalled();
   });
@@ -558,11 +635,11 @@ describe('FtpRemote: stability (timeouts, stale reconnect, truncated download)',
             });
           } else {
             sock.emit('secureConnect');
-            w.write(Buffer.from('ok'));
+            w.write(Buffer.from('ok!'));
           }
         });
       }, { secure: true, certVerifier: () => true });
-      expect((await r.get('a')).toString()).toBe('ok');
+      expect((await r.get('a')).toString()).toBe('ok!');
       expect(clients).toHaveLength(2);
       expect(clients[0].close).toHaveBeenCalled();
     } finally {

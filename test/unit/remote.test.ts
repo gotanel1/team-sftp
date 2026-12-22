@@ -405,6 +405,52 @@ describe('Remote: stability (keepalive, timeout watchdog, stale reconnect)', () 
     }
   });
 
+  it('ส่ง/รับไฟล์นานเกิน transferMs แต่ยังเดินอยู่ → ไม่ถูกตัด และข้อมูลครบทุก byte', async () => {
+    const orig = REMOTE_TIMEOUTS.transferMs;
+    REMOTE_TIMEOUTS.transferMs = 600;
+    try {
+      const data = Buffer.alloc(9_000_000, 'abcdefg');
+      const slow = () => new Promise(res => setTimeout(res, 40));
+      const got: Buffer[] = [];
+      const { r, clients } = setup({
+        exists: async () => 'd', chmod: async () => '', posixRename: async () => '', delete: async () => '',
+        stat: async () => ({ isFile: true, modifyTime: 1000, size: data.length }),
+        put: async (src: AsyncIterable<Buffer>) => { for await (const b of src) { got.push(b); await slow(); } },
+        get: async (_p: string, dst: NodeJS.WritableStream) => { for (const b of got) { dst.write(b); await slow(); } },
+      });
+      const t = Date.now();
+      await r.putAtomic('big.zip', data, async () => {});
+      expect(Date.now() - t).toBeGreaterThan(600);
+      expect(Buffer.concat(got).equals(data)).toBe(true);
+      expect((await r.get('big.zip')).equals(data)).toBe(true);
+      expect(clients).toHaveLength(1);
+    } finally {
+      REMOTE_TIMEOUTS.transferMs = orig;
+    }
+  });
+
+  it('ส่งไฟล์แล้วหยุดนิ่งกลางทาง → ตัดเมื่อเงียบครบ transferMs แล้วส่งใหม่ทั้งไฟล์', async () => {
+    const orig = REMOTE_TIMEOUTS.transferMs;
+    REMOTE_TIMEOUTS.transferMs = 60;
+    try {
+      let calls = 0;
+      let sent = Buffer.alloc(0);
+      const { r, clients } = setup({
+        exists: async () => 'd', chmod: async () => '', posixRename: async () => '', delete: async () => '',
+        stat: async () => ({ isFile: true, modifyTime: 1000, size: 3 }),
+        put: async (src: AsyncIterable<Buffer>) => {
+          if (calls++ === 0) return new Promise(() => {});
+          for await (const b of src) sent = Buffer.concat([sent, b]);
+        },
+      });
+      await r.putAtomic('a.txt', Buffer.from('abc'), async () => {});
+      expect(sent.toString()).toBe('abc');
+      expect(clients).toHaveLength(2);
+    } finally {
+      REMOTE_TIMEOUTS.transferMs = orig;
+    }
+  });
+
   it('connection เดิมที่เปิดค้างไว้หลุดระหว่างงานใหม่ → ต่อใหม่ทันทีโดยไม่ต้องรอ sleep', async () => {
     let calls = 0;
     const { r, clients, sleep } = setup({

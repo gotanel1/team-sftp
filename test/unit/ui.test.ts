@@ -355,6 +355,27 @@ describe('uploadFlow', () => {
     expect(a.pending.has('a.txt')).toBe(false);
   });
 
+  it('teammate uploads again while the overwrite dialog is open → asks again with the new version, both versions backed up', async () => {
+    const save = vi.fn(async () => ({}));
+    const a = makeApp({ backups: { save } as unknown as BackupSink });
+    const found = (data: string, mtime: number) => ({
+      kind: 'conflict' as const,
+      decision: { kind: 'conflict' as const, reason: 'changed' as const, user: 'Somchai' },
+      remoteStat: { mtime, size: data.length },
+      remoteContent: Buffer.from(data),
+    });
+    vi.mocked(transfer.tryUpload).mockResolvedValueOnce(found('v1', 1)).mockResolvedValueOnce(found('v2', 2));
+    vi.mocked(transfer.forceUpload).mockRejectedValueOnce(new transfer.RaceError('changed')).mockResolvedValueOnce({ kind: 'uploaded' });
+    const warn = vi.spyOn(win, 'showWarningMessage').mockResolvedValue('เขียนทับ');
+
+    await uploadFlow(a, 'a.txt', uri, true);
+
+    expect(warn).toHaveBeenCalledTimes(4); // (แจ้ง conflict + ยืนยัน) × 2 เวอร์ชัน
+    expect(vi.mocked(transfer.forceUpload).mock.calls.map(c => c[3]?.data.toString())).toEqual(['v1', 'v2']);
+    expect(save.mock.calls.map((c: any[]) => c[1].toString())).toEqual(['v1', 'v2']);
+    expect(a.pending.has('a.txt')).toBe(false);
+  });
+
   it('overwrite refuses an unsaved editor and keeps the file pending', async () => {
     const a = makeApp();
     conflict();

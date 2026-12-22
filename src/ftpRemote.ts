@@ -2,10 +2,10 @@ import { Client, FTPContext } from 'basic-ftp';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
-import { Readable, Writable } from 'node:stream';
+import { Readable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { FileStat } from './conflict';
-import { ListOptions, REMOTE_TIMEOUTS, RemoteEntry, RemoteFs, TMP_EXT, closedError, isRetryable, renameAside, safeName, withTimeout } from './remote';
+import { ListOptions, REMOTE_TIMEOUTS, RemoteEntry, RemoteFs, TMP_EXT, chunked, closedError, collector, isRetryable, renameAside, safeName, withTimeout } from './remote';
 
 export interface FtpOptions {
   host: string;
@@ -36,6 +36,8 @@ export class FtpRemote implements RemoteFs {
   // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) รันเลย ไม่งั้นรอคิวตัวเองจน deadlock
   private current = new AsyncLocalStorage<Client>();
   private closed = false;
+  private lastProgress = 0;
+  private progress = () => { this.lastProgress = Date.now(); };
   onOffline?: (offline: boolean) => void;
 
   constructor(
@@ -110,7 +112,9 @@ export class FtpRemote implements RemoteFs {
           const fp = s.getPeerCertificate?.()?.fingerprint256;
           if (!this.pinned || !fp || fp !== this.pinned) s.destroy(hostDenied(this.opts.host, fp));
         };
-        if ((s as any).getCipher?.() !== undefined) {
+        // ห้ามดูจาก getCipher()/ใบรับรอง: ตอนขอ resume session ทั้งสองค่ามาจาก session เก่าตั้งแต่ก่อน handshake
+        // ตรวจตอนนั้นจะผ่านทั้งที่ยังไม่รู้ว่าปลายทางเป็นใคร
+        if ((s as any).secureConnecting === false) {
           check();
         } else {
           // กัน TLS handshake บน data connection ค้าง (เช่น Plesk/firewall ตัด passive port) ไม่ให้รอจนครบ transferMs
@@ -121,7 +125,10 @@ export class FtpRemote implements RemoteFs {
           const clear = () => clearTimeout(timer);
           s.once('close', clear);
           s.once('error', clear);
-          s.once('secureConnect', () => { clear(); check(); });
+          // basic-ftp ก็ดู getCipher() ก่อนเริ่มส่ง: บังคับให้รอ handshake จริง ไม่งั้นไฟล์ว่างปิดสายกลาง handshake จนอัปโหลดไม่ได้
+          const getCipher = s.getCipher;
+          s.getCipher = () => undefined as any;
+          s.once('secureConnect', () => { s.getCipher = getCipher; clear(); check(); });
         }
         return res;
       },
@@ -163,6 +170,7 @@ export class FtpRemote implements RemoteFs {
           timeoutMs,
           'FTP operation',
           () => this.drop(),
+          () => this.lastProgress,
         );
         this.lastActivity = Date.now();
         this.onOffline?.(false);
@@ -230,11 +238,11 @@ export class FtpRemote implements RemoteFs {
       const abs = this.abs(rel);
       const expectedSize = await c.size(abs);
       const chunks: Buffer[] = [];
-      await c.downloadTo(new Writable({ write(chunk, _, done) { chunks.push(chunk); done(); } }), abs);
+      await c.downloadTo(collector(chunks, this.progress), abs);
       const data = Buffer.concat(chunks);
-      // กัน data connection หลุดกลางทางแล้ว basic-ftp คืน 0 ไบต์ทั้งที่ไฟล์มีเนื้อหา: retry บน connection ใหม่
-      if (expectedSize > 0 && data.length === 0) {
-        throw Object.assign(new Error(`Incomplete download of ${rel}: expected ${expectedSize} bytes, got 0`), { code: 'ECONNRESET' });
+      // กัน data connection หลุดกลางทางแล้ว basic-ftp คืนข้อมูลไม่ครบโดยไม่มี error: retry บน connection ใหม่
+      if (data.length < expectedSize) {
+        throw Object.assign(new Error(`Incomplete download of ${rel}: expected ${expectedSize} bytes, got ${data.length}`), { code: 'ECONNRESET' });
       }
       return data;
     }, REMOTE_TIMEOUTS.transferMs);
@@ -246,7 +254,7 @@ export class FtpRemote implements RemoteFs {
       const tmp = `${dst}.${hex()}${TMP_EXT}`;
       await c.ensureDir(posix.dirname(dst)); // เปลี่ยน cwd: ทุกคำสั่งในไฟล์นี้จึงใช้ path เต็ม
       try {
-        await c.uploadFrom(Readable.from(data), tmp);
+        await c.uploadFrom(chunked(data, this.progress), tmp);
         await beforeRename();
         try {
           await c.rename(tmp, dst);
@@ -290,6 +298,7 @@ export class FtpRemote implements RemoteFs {
         const stat = !needStat || f.modifiedAt || f.isDirectory
           ? { mtime: toSeconds(f.modifiedAt?.getTime() ?? 0), size: f.size }
           : await this.statOf(c, this.abs(rel));
+        this.progress(); // stat ทีละไฟล์: โฟลเดอร์ใหญ่ใช้เวลารวมเกิน opMs ได้
         if (stat) out.push({ rel, isDir: f.isDirectory, stat });
       }
       return out;

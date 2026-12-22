@@ -72,7 +72,17 @@ const hostKeyLabel = (key: string) => key.slice(HOSTKEY_PREFIX.length);
 
 export function activate(context: vscode.ExtensionContext) {
   const folder = vscode.workspace.workspaceFolders?.[0]; // shortcut: รองรับ workspace folder แรกเท่านั้น
-  if (!folder) return;
+  if (!folder) {
+    // ยังไม่ได้เปิดโฟลเดอร์: คำสั่งใน Command Palette ต้องบอกว่าให้ทำอะไร ไม่ใช่ "command not found"
+    const askFolder = async () => {
+      const pick = await vscode.window.showWarningMessage('Team SFTP: เปิดโฟลเดอร์โปรเจกต์ก่อนใช้งาน', 'เปิดโฟลเดอร์');
+      if (pick) await vscode.commands.executeCommand('vscode.openFolder');
+    };
+    for (const { command } of context.extension.packageJSON.contributes.commands) {
+      context.subscriptions.push(vscode.commands.registerCommand(command, askFolder));
+    }
+    return;
+  }
   const root = folder.uri.fsPath;
   const cfgUri = vscode.Uri.joinPath(folder.uri, '.vscode', CONFIG_FILE);
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
@@ -635,21 +645,16 @@ export function activate(context: vscode.ExtensionContext) {
 
     vscode.commands.registerCommand('teamSftp.uploadChanged', () =>
       run(async a => {
-        let sourceLabel = 'เทียบกับ base';
+        let inGit = new Set<string>();
         let scanCancelled = false;
         const changes = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: 'Team SFTP: กำลังค้นหาไฟล์ที่แก้ในเครื่อง…', cancellable: true },
           async (_p, token) => {
-            const gitFiles = await gitChangedFiles(a.root);
-            if (token.isCancellationRequested) { scanCancelled = true; return []; }
-            const candidateGit = gitFiles?.filter(f => !a.ignored(f));
-            const isCancelled = () => token.isCancellationRequested;
-            if (candidateGit && candidateGit.length > 0) {
-              sourceLabel = 'Git';
-              return findLocalChanged(a.root, a.ctx.bases, a.ignored, candidateGit, isCancelled);
-            }
-            sourceLabel = 'เทียบกับ base';
-            return findLocalChanged(a.root, a.ctx.bases, a.ignored, undefined, isCancelled);
+            inGit = new Set((await gitChangedFiles(a.root))?.filter(f => !a.ignored(f)));
+            // เทียบกับ base เสมอ: git status ไม่เห็นงานที่ commit แล้วแต่ยังไม่ได้อัปโหลด
+            const found = await findLocalChanged(a.root, a.ctx.bases, a.ignored, () => token.isCancellationRequested);
+            if (token.isCancellationRequested) scanCancelled = true;
+            return found;
           },
         );
         if (scanCancelled) return;
@@ -658,16 +663,20 @@ export function activate(context: vscode.ExtensionContext) {
           return;
         }
         type ChangeItem = vscode.QuickPickItem & { rel: string };
-        const items: ChangeItem[] = changes.map(c => ({
-          label: path.posix.basename(c.rel),
-          description: c.rel,
-          detail: c.kind === 'new' ? 'ไฟล์ใหม่ (new)' : 'แก้ไขแล้ว (modified)',
-          picked: true,
-          rel: c.rel,
-        }));
+        // git บอกได้ว่าไฟล์ที่ยังไม่มี base ตัวไหนเพิ่งแก้: ตัวอื่นแสดงไว้แต่ไม่ติ๊กให้ กันเผลออัปโหลดทั้งโปรเจกต์ที่ยังไม่เคย sync
+        const items: ChangeItem[] = changes.map(c => {
+          const picked = c.kind === 'modified' || !inGit.size || inGit.has(c.rel);
+          return {
+            label: path.posix.basename(c.rel),
+            description: c.rel,
+            detail: c.kind === 'modified' ? 'แก้ไขแล้ว (modified)' : picked ? 'ไฟล์ใหม่ (new)' : 'ยังไม่เคย sync (ไม่ได้ติ๊กให้)',
+            picked,
+            rel: c.rel,
+          };
+        }).sort((x, y) => Number(y.picked) - Number(x.picked));
         const picked = await vscode.window.showQuickPick(items, {
           canPickMany: true,
-          title: `อัปโหลดไฟล์ที่แก้ในเครื่อง (${changes.length} ไฟล์ · ${sourceLabel})`,
+          title: `อัปโหลดไฟล์ที่แก้ในเครื่อง (${changes.length} ไฟล์ · ${inGit.size ? 'Git + base' : 'เทียบกับ base'})`,
           placeHolder: 'เลือกไฟล์ที่ต้องการอัปโหลด',
         });
         if (!picked || !picked.length) return;
@@ -806,11 +815,10 @@ export function activate(context: vscode.ExtensionContext) {
             );
             if (ok !== 'กู้คืน') continue;
             const outcome = await serial(targetRel, async () => {
-              try {
-                const cur = await fetchRemote(a.ctx, targetRel);
-                await backups.save(targetRel, cur.data, { reason: 'overwrite' }).catch(() => {});
-              } catch { /* ข้ามถ้าบนเซิร์ฟเวอร์ไม่มีไฟล์หรืออ่านไม่ได้ */ }
-              const res = await forceUpload(a.ctx, targetRel, data);
+              // อ่านไม่ได้ = สำรองของปัจจุบันไม่ได้ ห้ามทับต่อ ข้ามได้เฉพาะตอนไม่มีไฟล์บนเซิร์ฟเวอร์
+              const cur = await fetchRemote(a.ctx, targetRel).catch(e => { if (isNotFound(e)) return undefined; throw e; });
+              if (cur) await backups.save(targetRel, cur.data, { reason: 'overwrite' }).catch(() => {});
+              const res = await forceUpload(a.ctx, targetRel, data, cur);
               const uri = uriOf(targetRel);
               let localSkipped = false;
               if (!isDirty(uri)) {

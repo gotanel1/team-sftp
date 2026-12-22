@@ -1,6 +1,7 @@
 import SftpClient from 'ssh2-sftp-client';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { posix } from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import type { FileStat } from './conflict';
 
@@ -49,6 +50,7 @@ export const closedError = () => Object.assign(new Error('Connection closed'), {
 
 export const REMOTE_TIMEOUTS = {
   connectMs: 15_000,
+  // opMs/transferMs นับตั้งแต่ความคืบหน้าล่าสุด ไม่ใช่เวลารวม: ไฟล์ใหญ่บนเน็ตช้าต้องส่งจนจบได้
   opMs: 25_000,
   transferMs: 300_000,
   idleReconnectMs: 90_000,
@@ -56,18 +58,43 @@ export const REMOTE_TIMEOUTS = {
 
 const RETRY_BACKOFF_MS = [500, 1500, 3000];
 
-/** ตัดคำสั่งที่ค้างเงียบๆ (เช่น NAT ตัดสายหรือ TLS handshake ค้าง) ไม่ให้คิวหมุนค้างตลอดกาล */
-export function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void): Promise<T> {
+/**
+ * ตัดคำสั่งที่ค้างเงียบๆ (เช่น NAT ตัดสายหรือ TLS handshake ค้าง) ไม่ให้คิวหมุนค้างตลอดกาล
+ * lastProgress (เวลาที่งานคืบหน้าล่าสุด): ถ้าใส่ จะตัดเมื่อเงียบครบ ms เท่านั้น
+ */
+export function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void, lastProgress?: () => number): Promise<T> {
   if (!(ms > 0)) return promise;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const start = Date.now();
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      try { onTimeout?.(); } catch { /* ignore */ }
-      reject(Object.assign(new Error(`Timeout (${label})`), { code: 'ETIMEDOUT' }));
-    }, ms);
-    timer.unref?.();
+    const arm = (wait: number) => {
+      timer = setTimeout(() => {
+        const left = lastProgress ? Math.max(start, lastProgress()) + ms - Date.now() : 0;
+        if (left > 0) return arm(left);
+        try { onTimeout?.(); } catch { /* ignore */ }
+        reject(Object.assign(new Error(`Timeout (${label})`), { code: 'ETIMEDOUT' }));
+      }, wait);
+      timer.unref?.();
+    };
+    arm(ms);
   });
   return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+const CHUNK = 254 * 1024; // write ใหญ่สุดต่อ packet ของ ssh2 กับ OpenSSH: ไม่เพิ่มจำนวนรอบไปกลับจากการส่งทั้งก้อน
+/** ส่ง data ทีละก้อน เรียก onChunk ทุกครั้งที่ปลายทางขอก้อนถัดไป (= ก้อนก่อนหน้าไปแล้ว) */
+export function chunked(data: Buffer, onChunk: () => void): Readable {
+  return Readable.from((function* () {
+    for (let i = 0; i < data.length; i += CHUNK) {
+      onChunk();
+      yield data.subarray(i, i + CHUNK);
+    }
+  })(), { objectMode: false });
+}
+
+/** รับข้อมูลเก็บลง chunks เรียก onChunk ทุกก้อนที่มาถึง */
+export function collector(chunks: Buffer[], onChunk: () => void): Writable {
+  return new Writable({ write(chunk, _, done) { onChunk(); chunks.push(chunk); done(); } });
 }
 
 function forceCloseSftp(c: SftpClient | undefined) {
@@ -107,6 +134,8 @@ export class Remote implements RemoteFs {
   // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) ใช้ connection เดิมเลย ไม่รอคิวตัวเองจน deadlock และไม่ retry ซ้อน
   private current = new AsyncLocalStorage<SftpClient>();
   private closed = false;
+  private lastProgress = 0;
+  private progress = () => { this.lastProgress = Date.now(); };
   onOffline?: (offline: boolean) => void;
 
   constructor(
@@ -177,6 +206,7 @@ export class Remote implements RemoteFs {
             if (this.conn === conn) this.conn = undefined;
             forceCloseSftp(c);
           },
+          () => this.lastProgress,
         );
         this.lastActivity = Date.now();
         this.onOffline?.(false);
@@ -219,7 +249,11 @@ export class Remote implements RemoteFs {
   }
 
   get(rel: string): Promise<Buffer> {
-    return this.run(async c => (await c.get(this.abs(rel))) as Buffer, REMOTE_TIMEOUTS.transferMs);
+    return this.run(async c => {
+      const chunks: Buffer[] = [];
+      await c.get(this.abs(rel), collector(chunks, this.progress));
+      return Buffer.concat(chunks);
+    }, REMOTE_TIMEOUTS.transferMs);
   }
 
   /** อัปโหลดเป็น .sftp-tmp ก่อน เรียก beforeRename (โยน error เพื่อยกเลิก) แล้วค่อย rename ทับ */
@@ -229,7 +263,7 @@ export class Remote implements RemoteFs {
       const tmp = `${dst}.${randomBytes(4).toString('hex')}${TMP_EXT}`;
       await this.ensureDir(c, posix.dirname(dst));
       try {
-        await c.put(data, tmp);
+        await c.put(chunked(data, this.progress), tmp);
         await beforeRename();
         // รักษาสิทธิ์ไฟล์เดิมบน Linux (เช่น 0755, 0600) ถ้าไฟล์ปลายทางมีอยู่แล้ว
         const prev = await c.stat(dst).catch((e: any) => {

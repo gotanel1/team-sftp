@@ -148,7 +148,7 @@ describe('walkRemote / buildPlan', () => {
 });
 
 describe('findLocalChanged', () => {
-  it('เดินดูทั้งโฟลเดอร์ (ไม่ส่ง onlyRels): แยก new / modified, ข้ามไฟล์ที่ไม่เปลี่ยนและที่ ignore, เรียงตาม rel', async () => {
+  it('เดินดูทั้งโฟลเดอร์: แยก new / modified, ข้ามไฟล์ที่ไม่เปลี่ยนและที่ ignore, เรียงตาม rel', async () => {
     const root = await tempDir('flc-');
     const bases = new BaseStore(await tempDir('flc-bs-'));
 
@@ -167,35 +167,6 @@ describe('findLocalChanged', () => {
       { rel: 'mod.txt', kind: 'modified' },
       { rel: 'src/new.ts', kind: 'new' },
     ]);
-  });
-
-  it('onlyRels: ตรวจเฉพาะไฟล์ที่ระบุ, ตัดซ้ำ, ข้าม ignored / ไฟล์ที่ถูกลบ (ENOENT) / โฟลเดอร์ (EISDIR)', async () => {
-    const root = await tempDir('flc-only-');
-    const bases = new BaseStore(await tempDir('flc-only-bs-'));
-
-    await mkdir(join(root, 'src'), { recursive: true });
-    await mkdir(join(root, 'node_modules'), { recursive: true });
-    await writeFile(join(root, 'src', 'a.ts'), 'new-a');
-    await writeFile(join(root, 'b.ts'), 'v2');
-    await writeFile(join(root, 'other.ts'), 'not-in-onlyRels');
-    await writeFile(join(root, 'same.ts'), 'same');
-    await writeFile(join(root, 'node_modules', 'x.js'), 'ig');
-
-    await bases.set('b.ts', { mtime: 1, size: 2 }, Buffer.from('v1'));
-    await bases.set('same.ts', { mtime: 1, size: 4 }, Buffer.from('same'));
-
-    const res = await findLocalChanged(
-      root,
-      bases,
-      makeIgnore(['node_modules']),
-      ['src/a.ts', 'src/a.ts', 'b.ts', 'same.ts', 'deleted.ts', 'src', 'node_modules/x.js', ''],
-    );
-    expect(res).toEqual([
-      { rel: 'b.ts', kind: 'modified' },
-      { rel: 'src/a.ts', kind: 'new' },
-    ]);
-
-    expect(await findLocalChanged(root, bases, makeIgnore([]), [])).toEqual([]);
   });
 
   it('isCancelled หยุด walkRemote และ findLocalChanged ทันทีไม่ไล่โฟลเดอร์ที่เหลือ', async () => {
@@ -223,6 +194,6 @@ describe('findLocalChanged', () => {
     const bases = new BaseStore(await tempDir('flc-cancel-bs-'));
     await writeFile(join(root, 'a.txt'), 'a');
     await writeFile(join(root, 'b.txt'), 'b');
-    expect(await findLocalChanged(root, bases, makeIgnore([]), ['a.txt', 'b.txt'], () => true)).toEqual([]);
+    expect(await findLocalChanged(root, bases, makeIgnore([]), () => true)).toEqual([]);
   });
 });

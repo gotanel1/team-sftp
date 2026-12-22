@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.7
+
+- **Security (FTPS): data connections are now really checked against the remembered certificate.** The check ran before the TLS handshake had finished and looked at the previous session's certificate, so someone intercepting the connection could read uploads or replace downloads. It now runs after the handshake, before any data is sent or used. SFTP was not affected.
+- **Fixed: empty files could not be uploaded over FTPS.**
+- **Fixed: Merge damaged files that aren't UTF-8** (such as TIS-620 / Windows-874) and uploaded the result. Merge now keeps every byte. If your copy and the server copy use different encodings, Merge stops and explains instead of mixing them.
+- **Fixed: Overwrite could replace a newer version you were never shown.** If a teammate uploads again while the dialog is open, nothing is overwritten and you are asked again with the new version. **Restore to server** has the same protection, and stops if it can't back up the current server copy first.
+- **Fixed: incomplete downloads were accepted** unless they were completely empty. The size is now checked, so a half-downloaded file never replaces your local copy.
+- **Fixed: transfers longer than 5 minutes always failed** and blocked the queue while retrying. The limit now applies to time without progress, so large files on slow connections finish.
+- **Fixed: large folders timed out on FTP servers without `MLSD`.**
+- **Fixed: Upload Changed Files missed committed edits** when another file was still uncommitted. It now always compares against your sync bases. In a Git repository, files that were never synced and aren't in `git status` are listed but not ticked.
+- **Fixed: uploading an unchanged file replaced the author's name with yours.** Files that already match the server are no longer uploaded again.
+- **Fixed: commands failed with "command not found" when no folder was open.** They now offer to open one.
+
 ## 0.4.6
 
 - **Fixed: an upload could overwrite a teammate's change made in the same second.** SFTP/FTP report file times in whole seconds, so a same-size edit within that second looked unchanged. For files up to 1 MB, Team SFTP now reads the server copy right before replacing it and compares the content; if it differs you get the usual conflict instead of a silent overwrite. This costs one extra download per upload of such files. Larger files keep the time-and-size check.

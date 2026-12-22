@@ -108,17 +108,28 @@ describe.skipIf(!enabled).each(protocols)('transfer (%s)', p => {
     A.remote.putAtomic = (rel, data) => put(rel, data, async () => { puts++; throw new RaceError('x'); });
     await expect(tryUpload(A, 'x.txt', buf('a'))).rejects.toThrow('x.txt ถูกเปลี่ยนบนเซิร์ฟเวอร์ตลอดเวลา');
     expect(puts).toBe(3);
-    puts = 0;
-    await expect(forceUpload(A, 'x.txt', buf('a'))).rejects.toThrow('x.txt ถูกเปลี่ยนบนเซิร์ฟเวอร์ตลอดเวลา');
-    expect(puts).toBe(3);
   });
 
-  it('forceUpload เขียนทับได้', async () => {
+  it('forceUpload เขียนทับของที่เห็นได้ แต่ถ้ามีคนแก้หลังจากนั้น → RaceError และงานใหม่ไม่ถูกทับ', async () => {
     const root = newRoot();
     const A = await makeUser(p, root, 'A'), B = await makeUser(p, root, 'B');
     await tryUpload(A, 'x.txt', buf('one'));
-    expect((await forceUpload(B, 'x.txt', buf('forced'))).kind).toBe('uploaded');
+    const seen = await fetchRemote(B, 'x.txt');
+    expect((await forceUpload(B, 'x.txt', buf('forced'), seen)).kind).toBe('uploaded');
     expect((await A.remote.get('x.txt')).toString()).toBe('forced');
+    await expect(forceUpload(A, 'x.txt', buf('again'), seen)).rejects.toBeInstanceOf(RaceError);
+    expect((await A.remote.get('x.txt')).toString()).toBe('forced');
+  });
+
+  it('ไฟล์ใหญ่หลายก้อนและไฟล์ว่าง → ส่งและรับได้ครบทุก byte', async () => {
+    const A = await makeUser(p, newRoot(), 'A');
+    const big = Buffer.alloc(3_000_000, 'team-sftp\n');
+    for (const [rel, data] of [['big.bin', big], ['empty.txt', Buffer.alloc(0)]] as const) {
+      expect((await tryUpload(A, rel, data)).kind).toBe('uploaded');
+      const f = await fetchRemote(A, rel);
+      expect(f.stat.size).toBe(data.length);
+      expect(f.data.equals(data)).toBe(true);
+    }
   });
 
   it('fetchRemote ไม่แตะ base จนกว่าคนเรียกจะ set เอง', async () => {

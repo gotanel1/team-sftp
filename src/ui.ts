@@ -4,9 +4,9 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { Config } from './config';
 import { FileStat, describeConflict, sha1 } from './conflict';
-import { hasMarkers, isBinary, merge3 } from './merge';
+import { hasMarkers, isBinary, mergeBytes } from './merge';
 import { TMP_EXT } from './remote';
-import { ConflictResult, Ctx, Fetched, fetchRemote, forceUpload, saveLocal, tryUpload } from './transfer';
+import { ConflictResult, Ctx, Fetched, RaceError, fetchRemote, forceUpload, saveLocal, tryUpload } from './transfer';
 
 export interface BackupSink {
   save(rel: string, content: Buffer, info: { reason: 'overwrite' | 'upload' | 'download'; user?: string; time?: number }): Promise<unknown>;
@@ -223,6 +223,7 @@ async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buff
   if (prompting.has(rel)) return;
   prompting.add(rel);
   let reupload = false;
+  let raced = false;
   try {
     const d = r.decision;
     const theirs = d.reason === 'deleted' ? undefined : r.remoteContent; // changed/noBase มีเนื้อหาเสมอ (decide ต้องใช้ hash)
@@ -269,10 +270,13 @@ async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buff
             try { await a.backups.save(rel, theirs, { reason: 'overwrite', user: d.user }); } catch { /* best-effort */ }
           }
           const t0 = Date.now();
-          const up = await forceUpload(a.ctx, rel, now).catch(e => {
+          const seen = theirs && r.remoteStat && { stat: r.remoteStat, data: theirs };
+          const up = await forceUpload(a.ctx, rel, now, seen).catch(e => {
+            if (e instanceof RaceError) return { kind: 'raced' as const };
             a.log?.(`OVERWRITE FAIL ${rel} (${Date.now() - t0}ms): ${e?.message ?? e}`);
             throw e;
           });
+          if (up.kind === 'raced') return up;
           const ms = Date.now() - t0;
           a.log?.(`OVERWRITE OK ${rel} (${ms}ms)${up.kind === 'uploaded' && up.metaFailed ? ' [meta failed]' : ''}`);
           uploaded(a, rel);
@@ -283,6 +287,11 @@ async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buff
           return;
         }
         if (res.kind === 'markers') return;
+        if (res.kind === 'raced') { // มีคนแก้ระหว่างรอกดยืนยัน: ตรวจใหม่แล้วถามจากของล่าสุด
+          a.log?.(`OVERWRITE STOPPED ${rel} (changed on server while confirming)`);
+          reupload = raced = true;
+          break;
+        }
         if (res.kind === 'uploaded' && res.metaFailed) {
           vscode.window.showWarningMessage(`อัปโหลด ${rel} แล้ว แต่บันทึกชื่อผู้แก้ไม่สำเร็จ`);
         } else {
@@ -295,15 +304,16 @@ async function resolveConflict(a: App, rel: string, uri: vscode.Uri, local: Buff
   } finally {
     prompting.delete(rel);
   }
-  if (reupload) await uploadFlow(a, rel, uri, true); // ตรวจซ้ำอีกรอบ เผื่อมีคนแก้ระหว่าง merge (นอก serial และ prompting)
+  if (reupload) await uploadFlow(a, rel, uri, true, raced); // ตรวจซ้ำอีกรอบ เผื่อมีคนแก้ระหว่าง merge (นอก serial และ prompting) raced = ยืนยันเขียนทับไปแล้ว ไม่ถาม confirmUpload ซ้ำ
 }
 
 async function mergeFlow(a: App, rel: string, uri: vscode.Uri, theirs: Buffer, remoteStat: FileStat, user?: string): Promise<boolean> {
   const ours = Buffer.from(await vscode.workspace.fs.readFile(uri)); // อ่านใหม่: ระหว่างรอกดปุ่มอาจ save เพิ่มไปแล้ว
-  const base = (await a.ctx.bases.content(rel))?.toString('utf8'); // undefined = ไม่มี base (merge แบบ 2 ฝั่ง)
-  const m = merge3(base, ours.toString('utf8'), theirs.toString('utf8'), user ?? 'เซิร์ฟเวอร์');
+  const base = await a.ctx.bases.content(rel); // undefined = ไม่มี base (merge แบบ 2 ฝั่ง)
+  const m = mergeBytes(base, ours, theirs, user ?? 'เซิร์ฟเวอร์');
+  if (!m) throw new Error(`${rel}: ไฟล์ในเครื่องกับบนเซิร์ฟเวอร์ใช้ encoding คนละแบบ (เช่น UTF-8 กับ TIS-620) Merge ให้ไม่ได้ แปลงไฟล์ในเครื่องให้ตรงกันก่อน หรือเลือกเขียนทับ`);
   // เขียนไม่ได้ (เช่น editor ยังไม่ save → DirtyError) ยังค้างใน pending ที่ resolveConflict ใส่ไว้
-  await writeLocal(a, rel, uri, Buffer.from(m.text), { stat: remoteStat, data: theirs }); // ของบนเซิร์ฟเวอร์เป็น base ใหม่หลังเขียนเสร็จ
+  await writeLocal(a, rel, uri, m.data, { stat: remoteStat, data: theirs }); // ของบนเซิร์ฟเวอร์เป็น base ใหม่หลังเขียนเสร็จ
   a.pending.delete(rel);
   if (m.conflict) a.unsent.add(rel); // ยังมี conflict marker บนดิสก์: ห้ามแสดงสถานะสีเขียว แต่ให้ save หลังแก้เสร็จอัปโหลดได้
   a.refreshStatus();

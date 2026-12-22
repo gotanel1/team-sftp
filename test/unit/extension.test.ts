@@ -1091,6 +1091,25 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
   });
 });
 
+describe('no folder open', () => {
+  it('every command in package.json asks to open a folder instead of failing with "command not found"', async () => {
+    const pkg = JSON.parse(await readFile(join(process.cwd(), 'package.json'), 'utf8'));
+    const registered = new Map<string, () => Promise<void>>();
+    vi.spyOn(cmds, 'registerCommand').mockImplementation((...args: any[]) => { registered.set(args[0], args[1]); return { dispose() {} }; });
+    const exec = vi.spyOn(cmds, 'executeCommand').mockResolvedValue(undefined);
+    ws.workspaceFolders = undefined;
+    activate({ subscriptions: [], extension: { packageJSON: pkg } } as any);
+    expect([...registered.keys()].sort()).toEqual(pkg.contributes.commands.map((c: any) => c.command).sort());
+
+    await registered.get('teamSftp.upload')!();
+    expect(win.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('เปิดโฟลเดอร์'), 'เปิดโฟลเดอร์');
+    expect(exec).not.toHaveBeenCalled();
+    vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('เปิดโฟลเดอร์');
+    await registered.get('teamSftp.config')!();
+    expect(exec).toHaveBeenCalledWith('vscode.openFolder');
+  });
+});
+
 describe('package.json new feature contributions', () => {
   it('declares all 7 new commands and context menu entries with expected when clauses and groups', async () => {
     const pkg = JSON.parse(await readFile(join(process.cwd(), 'package.json'), 'utf8'));
@@ -1159,7 +1178,7 @@ describe('Multiple profiles, production danger UI, and confirmUpload batch guard
 
   it('switches profiles, updates workspaceState, applies red errorBackground on danger, and logs switches', async () => {
     const h = await setupWorkspace(multiCfg);
-    expect(h.profileStatus.visible).toBe(true);
+    await vi.waitFor(() => expect(h.profileStatus.visible).toBe(true)); // config โหลดแบบ async หลัง activate
     expect(h.profileStatus.text).toBe('$(server-environment) staging');
     expect(h.profileStatus.backgroundColor).toBeUndefined();
 
@@ -1232,7 +1251,7 @@ describe('Multiple profiles, production danger UI, and confirmUpload batch guard
     await h.tree.getChildren();
     await flush();
     expect(h.secrets.has('teamSftp:deploy@staging.example.com:21')).toBe(false);
-    expect(h.profileStatus.visible).toBe(true);
+    await vi.waitFor(() => expect(h.profileStatus.visible).toBe(true)); // config โหลดแบบ async หลัง activate
     expect(h.profileStatus.text).toBe('$(server-environment) staging');
   });
 
@@ -1412,7 +1431,31 @@ describe('teamSftp.uploadChanged', () => {
     expect(sync.walkRemote).not.toHaveBeenCalled();
   });
 
-  it('uses Git fast path inside a git repository without calling walkRemote', async () => {
+  it('in a git repo: also offers edits that are already committed, and lists never-synced files unticked', async () => {
+    const execFileAsync = promisify(execFile);
+    const h = await setupWorkspace(undefined, async dir => {
+      const git = (...args: string[]) => execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: dir });
+      for (const f of ['committed.ts', 'dirty.ts', 'untouched.ts']) await writeFile(join(dir, f), 'v1');
+      await git('init');
+      await git('add', '.');
+      await git('commit', '-m', 'init');
+      await writeFile(join(dir, 'committed.ts'), 'v2');
+      await git('commit', '-am', 'edit');
+      await writeFile(join(dir, 'dirty.ts'), 'v2');
+    });
+    const bases = new BaseStore(join(h.storageDir, 'bases', sha1(Buffer.from('example.com:22:/var/www'))));
+    for (const f of ['committed.ts', 'dirty.ts']) await bases.set(f, { mtime: 1, size: 2 }, Buffer.from('v1'));
+
+    let offered: [string, boolean][] = [];
+    vi.spyOn(win, 'showQuickPick').mockImplementationOnce(async (items: any) => {
+      offered = items.map((i: any) => [i.rel, i.picked]);
+      return undefined;
+    });
+    await h.commands.get('teamSftp.uploadChanged')!();
+    expect(offered).toEqual([['committed.ts', true], ['dirty.ts', true], ['untouched.ts', false]]);
+  });
+
+  it('marks Git changes inside a git repository without calling walkRemote', async () => {
     const execFileAsync = promisify(execFile);
     const h = await setupWorkspace(undefined, async dir => {
       await execFileAsync('git', ['init'], { cwd: dir });
@@ -1494,7 +1537,7 @@ describe('teamSftp.restoreBackup', () => {
     await h.commands.get('teamSftp.restoreBackup')!(vscode.Uri.file(localFile));
 
     expect(ui.showDiff).toHaveBeenCalledWith(expect.anything(), 'app.ts', vscode.Uri.file(localFile), Buffer.from('old-server-v1'));
-    expect(transfer.forceUpload).toHaveBeenCalledWith(expect.anything(), 'app.ts', Buffer.from('old-server-v1'));
+    expect(transfer.forceUpload).toHaveBeenCalledWith(expect.anything(), 'app.ts', Buffer.from('old-server-v1'), { stat: { mtime: 2, size: 10 }, data: Buffer.from('current-v2') });
     expect(await readFile(localFile, 'utf8')).toBe('old-server-v1');
     // Current remote version was backed up before overwrite
     const afterList = await store.list('app.ts');
@@ -1503,6 +1546,26 @@ describe('teamSftp.restoreBackup', () => {
     expect(h.output.lines.some(l => l.includes('RESTORE OK app.ts'))).toBe(true);
     expect(treeRefreshSpy).toHaveBeenCalledOnce();
     expect(win.setStatusBarMessage).toHaveBeenCalledWith(expect.stringContaining('กู้คืน app.ts ขึ้นเซิร์ฟเวอร์แล้ว'), 5000);
+  });
+
+  it('does not overwrite the server when the current copy cannot be read for backup; a missing file is fine', async () => {
+    const h = await setupWorkspace();
+    const store = new BackupStore(join(h.storageDir, 'backups', sha1(Buffer.from('example.com:22:/var/www'))));
+    await store.save('app.ts', Buffer.from('old'), { reason: 'overwrite', time: 1 });
+    vi.spyOn(win, 'showQuickPick').mockImplementation(async (items: any) => items[0]);
+    const restore = async () => {
+      vi.spyOn(win, 'showWarningMessage').mockResolvedValueOnce('กู้คืนขึ้นเซิร์ฟเวอร์').mockResolvedValueOnce('กู้คืน');
+      await h.commands.get('teamSftp.restoreBackup')!(vscode.Uri.file(join(h.dir, 'app.ts')));
+    };
+
+    vi.mocked(transfer.fetchRemote).mockRejectedValueOnce(new Error('Timeout (SFTP operation)'));
+    await restore();
+    expect(transfer.forceUpload).not.toHaveBeenCalled();
+    expect(win.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('Timeout'));
+
+    vi.mocked(transfer.fetchRemote).mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+    await restore();
+    expect(transfer.forceUpload).toHaveBeenCalledWith(expect.anything(), 'app.ts', Buffer.from('old'), undefined);
   });
 
   it('informs cleanly in restoreBackup diff when local file is missing or binary', async () => {

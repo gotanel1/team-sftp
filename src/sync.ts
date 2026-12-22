@@ -121,13 +121,10 @@ export async function findLocalChanged(
   root: string,
   bases: Pick<BaseStore, 'get'>,
   ignored: (rel: string) => boolean,
-  onlyRels?: string[],
   isCancelled?: () => boolean,
 ): Promise<LocalChange[]> {
   if (isCancelled?.()) return [];
-  const rels = onlyRels !== undefined
-    ? [...new Set(onlyRels)].filter(rel => rel && !ignored(rel))
-    : await walkLocal(root, ignored, '', isCancelled);
+  const rels = await walkLocal(root, ignored, '', isCancelled);
   const out: LocalChange[] = [];
   for (const rel of rels) {
     if (isCancelled?.()) return out;
@@ -135,7 +132,7 @@ export async function findLocalChanged(
     try {
       data = await readFile(join(root, rel));
     } catch (e: any) {
-      if (e?.code === 'ENOENT' || e?.code === 'EISDIR') continue;
+      if (e?.code === 'ENOENT') continue; // ถูกลบระหว่างไล่อ่าน
       throw e;
     }
     const localHash = sha1(data);

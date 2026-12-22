@@ -6,7 +6,7 @@ import { BaseStore } from '../../src/baseStore';
 import { sha1 } from '../../src/conflict';
 import { writeMeta } from '../../src/meta';
 import type { Remote, RemoteFs } from '../../src/remote';
-import { type Ctx, VERIFY_MAX_BYTES, fetchRemote, forceUpload, saveLocal, tryUpload } from '../../src/transfer';
+import { type Ctx, RaceError, VERIFY_MAX_BYTES, fetchRemote, forceUpload, saveLocal, tryUpload } from '../../src/transfer';
 
 const dirs: string[] = [];
 const ctx = async (): Promise<Ctx> => {
@@ -46,6 +46,19 @@ describe('fetchRemote', () => {
       get: vi.fn(async () => Buffer.alloc(0)),
     } as unknown as Remote;
     await expect(fetchRemote(c, 'index.php')).rejects.toThrow(/ไม่สมบูรณ์.*500.*0 ไบต์/);
+  });
+
+  it('ได้มาไม่ครบ (250 จาก 500 ไบต์) → ปฏิเสธ', async () => {
+    const c = await ctx();
+    c.remote = { stat: vi.fn(async () => ({ mtime: 1000, size: 500 })), get: vi.fn(async () => Buffer.alloc(250)) } as unknown as Remote;
+    await expect(fetchRemote(c, 'index.php')).rejects.toThrow(/ไม่สมบูรณ์.*500.*250 ไบต์/);
+  });
+
+  it('ไฟล์ที่โตขึ้นระหว่างอ่าน (เช่น log) → รับได้ ไม่นับว่าขาด', async () => {
+    const c = await ctx();
+    const stat = vi.fn().mockResolvedValueOnce({ mtime: 1000, size: 500 }).mockResolvedValueOnce({ mtime: 3000, size: 520 });
+    c.remote = { stat, get: vi.fn(async () => Buffer.alloc(510)) } as unknown as Remote;
+    expect((await fetchRemote(c, 'app.log')).data).toHaveLength(510);
   });
 
   it('ยอมรับไฟล์ 0 ไบต์ถ้า re-stat ยืนยันว่าไฟล์บนเซิร์ฟเวอร์ว่างจริง', async () => {
@@ -160,12 +173,62 @@ describe('tryUpload: same-second edits (SFTP/FTP mtime is whole seconds)', () =>
     expect(m.remote.get.mock.calls.filter(([rel]) => rel === 'big.zip')).toHaveLength(0);
   });
 
-  it('forceUpload (user chose Overwrite) does not compare content', async () => {
+  it('forceUpload replaces what the user saw, but never a newer version (even same size, same second)', async () => {
     const c = await ctx();
     const m = memRemote({ 'a.php': { data: 'HELLO', mtime: 1000 } });
     c.remote = m.remote as unknown as Remote;
-    expect(await forceUpload(c, 'a.php', Buffer.from('mine!'))).toEqual({ kind: 'uploaded' });
+    const seen = await fetchRemote(c, 'a.php');
+    m.store.set('a.php', { data: Buffer.from('NEWER'), mtime: 1000, size: undefined });
+    await expect(forceUpload(c, 'a.php', Buffer.from('mine!'), seen)).rejects.toBeInstanceOf(RaceError);
+    expect(m.content('a.php')).toBe('NEWER');
+    expect(await forceUpload(c, 'a.php', Buffer.from('mine!'), await fetchRemote(c, 'a.php'))).toEqual({ kind: 'uploaded' });
     expect(m.content('a.php')).toBe('mine!');
-    expect(m.remote.get.mock.calls.filter(([rel]) => rel === 'a.php')).toHaveLength(0);
+  });
+
+  it('forceUpload of a deleted file (seen = undefined) stops if someone recreated it', async () => {
+    const c = await ctx();
+    const m = memRemote({ 'a.php': { data: 'recreated', mtime: 1000 } });
+    c.remote = m.remote as unknown as Remote;
+    await expect(forceUpload(c, 'a.php', Buffer.from('mine!'), undefined)).rejects.toBeInstanceOf(RaceError);
+    expect(m.content('a.php')).toBe('recreated');
+  });
+});
+
+describe('tryUpload: file already identical on the server', () => {
+  const metaOf = (m: ReturnType<typeof memRemote>) => JSON.parse(m.content('.sftp-meta/a.php.json')!);
+
+  it('unchanged since last sync → no upload, and the real author stays in meta', async () => {
+    const c = await ctx();
+    const data = Buffer.from('hello');
+    await c.bases.set('a.php', { mtime: 1000, size: 5 }, data);
+    const m = memRemote({ 'a.php': { data: 'hello', mtime: 1000 }, '.sftp-meta/a.php.json': { data: JSON.stringify({ hash: sha1(data), user: 'Somchai', time: 1 }), mtime: 1000 } });
+    c.remote = m.remote as unknown as Remote;
+    expect(await tryUpload(c, 'a.php', data)).toEqual({ kind: 'uploaded' });
+    expect(m.remote.putAtomic).not.toHaveBeenCalled();
+    expect(metaOf(m).user).toBe('Somchai');
+  });
+
+  it('a teammate already uploaded the same content → adopts it as the new base without uploading', async () => {
+    const c = await ctx();
+    await c.bases.set('a.php', { mtime: 1000, size: 3 }, Buffer.from('old'));
+    const m = memRemote({ 'a.php': { data: 'hello', mtime: 5000 } });
+    c.remote = m.remote as unknown as Remote;
+    expect(await tryUpload(c, 'a.php', Buffer.from('hello'))).toEqual({ kind: 'uploaded' });
+    expect(m.remote.putAtomic).not.toHaveBeenCalled();
+    expect(await c.bases.get('a.php')).toEqual({ mtime: 5000, size: 5, hash: sha1(Buffer.from('hello')) });
+  });
+
+  it('rename succeeded but its reply was lost → the retry still records us as the author', async () => {
+    const c = await ctx();
+    await c.bases.set('a.php', { mtime: 1000, size: 3 }, Buffer.from('old'));
+    const m = memRemote({ 'a.php': { data: 'old', mtime: 1000 } });
+    const realPut = m.remote.putAtomic.getMockImplementation()!;
+    m.remote.putAtomic.mockImplementationOnce(async (rel: string, data: Buffer, before: () => Promise<void>) => {
+      await realPut(rel, data, before); // ขึ้นไปแล้ว แต่สายหลุดก่อนได้คำตอบ: Remote ส่งใหม่แล้วเจอไฟล์เปลี่ยน
+      return realPut(rel, data, before);
+    });
+    c.remote = m.remote as unknown as Remote;
+    expect(await tryUpload(c, 'a.php', Buffer.from('hello'))).toEqual({ kind: 'uploaded' });
+    expect(metaOf(m)).toMatchObject({ user: 'A', hash: sha1(Buffer.from('hello')) });
   });
 });
