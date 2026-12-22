@@ -109,9 +109,9 @@ export function activate(context: vscode.ExtensionContext) {
     onDidChange: diffChanged.event,
     provideTextDocumentContent: uri => diffContents.get(uri.path) ?? '',
   };
-  const diffUri = (rel: string, content: Buffer): vscode.Uri => {
+  const diffUri = (rel: string, text: string): vscode.Uri => {
     const uri = vscode.Uri.from({ scheme: DIFF_SCHEME, path: `/${rel}` });
-    diffContents.set(uri.path, content.toString('utf8'));
+    diffContents.set(uri.path, text);
     diffChanged.fire(uri);
     return uri;
   };
@@ -947,7 +947,7 @@ async function createApp(
   status: vscode.StatusBarItem,
   profileStatus: vscode.StatusBarItem,
   log: (msg: string) => void,
-  diffUri: (rel: string, content: Buffer) => vscode.Uri,
+  diffUri: (rel: string, text: string) => vscode.Uri,
   warnPlainFtp: () => void,
   isCurrent: (a: App) => boolean,
 ): Promise<App> {

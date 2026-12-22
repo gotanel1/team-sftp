@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.8
+
+- **Fixed: diffs of Thai files that aren't UTF-8 (TIS-620 / Windows-874) showed `�` instead of text.** Every diff view now shows both sides as readable Thai. If VS Code is set to open the file with another encoding (`files.encoding`), the server side uses that encoding too. If it isn't set, your side is shown read-only, because saving such a file from an editor that reads it as UTF-8 would damage it.
+
 ## 0.4.7
 
 - **Security (FTPS): data connections are now really checked against the remembered certificate.** The check ran before the TLS handshake had finished and looked at the previous session's certificate, so someone intercepting the connection could read uploads or replace downloads. It now runs after the handshake, before any data is sent or used. SFTP was not affected.

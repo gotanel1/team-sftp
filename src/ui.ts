@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { isUtf8 } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
@@ -26,7 +27,7 @@ export interface App {
   unsent: Set<string>; // save แล้วแต่อัปโหลดไม่สำเร็จ (เช่น ออฟไลน์) Resolve จะลองใหม่ให้
   ignored: (rel: string) => boolean;
   refreshStatus(): void;
-  diffUri?: (rel: string, content: Buffer) => vscode.Uri;
+  diffUri?: (rel: string, text: string) => vscode.Uri;
   prompting?: Set<string>;
   backups?: BackupSink;
   log?: (line: string) => void;
@@ -321,17 +322,32 @@ async function mergeFlow(a: App, rel: string, uri: vscode.Uri, theirs: Buffer, r
   return m.conflict;
 }
 
+/** encoding ที่ editor ใช้เปิดไฟล์นี้ (VS Code 1.100+) undefined = UTF-8 หรือไม่รู้ */
+async function editorEncoding(uri: vscode.Uri): Promise<string | undefined> {
+  const { encoding } = (await vscode.workspace.openTextDocument(uri)) as { encoding?: string };
+  return encoding?.startsWith('utf') ? undefined : encoding;
+}
+
 export async function showDiff(a: App, rel: string, uri: vscode.Uri, theirs: Buffer) {
   let left: vscode.Uri;
+  let right = uri;
   if (a.diffUri) {
-    left = a.diffUri(rel, theirs);
+    const local = await readLocal(uri);
+    const oursReadable = !local || isUtf8(local);
+    const encoding = oursReadable && isUtf8(theirs) ? undefined : await editorEncoding(uri);
+    // shortcut: ไม่ได้ตั้ง files.encoding ถือว่าเป็นไทย (TIS-620 เป็นส่วนหนึ่งของ windows-874) ถ้ามีทีมที่ใช้ภาษาอื่นค่อยให้เลือก
+    const text = async (b: Buffer): Promise<string> => isUtf8(b) ? b.toString('utf8')
+      : encoding ? (vscode.workspace as any).decode(b, { encoding }) : new TextDecoder('windows-874').decode(b);
+    left = a.diffUri(rel, await text(theirs));
+    // editor อ่านไฟล์นี้ผิด encoding: แสดงฝั่งเราแบบอ่านอย่างเดียว เพราะถ้าแก้แล้ว save จาก editor ตัวอักษรไทยในไฟล์จะหาย
+    if (!oursReadable && !encoding) right = a.diffUri(`.team-sftp-local/${rel}`, await text(local!));
   } else {
     const file = join(a.storageDir, 'remote-view', sha1(Buffer.from(rel)), posix.basename(rel));
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, theirs);
     left = vscode.Uri.file(file);
   }
-  await vscode.commands.executeCommand('vscode.diff', left, uri, `${rel} (เซิร์ฟเวอร์ ↔ ของคุณ)`);
+  await vscode.commands.executeCommand('vscode.diff', left, right, `${rel} (เซิร์ฟเวอร์ ↔ ของคุณ)`);
 }
 
 function notifyDownloaded(rel: string) {

@@ -637,7 +637,7 @@ describe('Req 5: read-only diff ContentProvider', () => {
     });
     const changedSpy = vi.fn();
     provider!.onDidChange!(changedSpy);
-    const uri = capturedApp!.diffUri!('src/a.ts', Buffer.from('remote content'));
+    const uri = capturedApp!.diffUri!('src/a.ts', 'remote content');
     expect(uri.scheme).toBe('team-sftp-diff');
     expect(uri.path).toBe('/src/a.ts');
     expect(changedSpy).toHaveBeenCalledWith(uri);

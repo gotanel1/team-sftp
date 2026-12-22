@@ -441,7 +441,7 @@ describe('uploadFlow', () => {
     await uploadFlow(a, 'a.txt', uri, true);
 
     expect(busyDuringDiff).toBe(false);
-    expect(diffUri).toHaveBeenCalledWith('a.txt', Buffer.from('theirs\n'));
+    expect(diffUri).toHaveBeenCalledWith('a.txt', 'theirs\n');
     expect(exec).toHaveBeenCalledWith('vscode.diff', expect.anything(), uri, 'a.txt (เซิร์ฟเวอร์ ↔ ของคุณ)');
     expect(warn).toHaveBeenCalledTimes(2);
   });
@@ -549,9 +549,35 @@ describe('showDiff', () => {
 
     await showDiff(a, 'a.txt', uri, Buffer.from('remote\n'));
 
-    expect(diffUri).toHaveBeenCalledWith('a.txt', Buffer.from('remote\n'));
+    expect(diffUri).toHaveBeenCalledWith('a.txt', 'remote\n');
     expect(exec).toHaveBeenCalledWith('vscode.diff', left, uri, 'a.txt (เซิร์ฟเวอร์ ↔ ของคุณ)');
     expect(await readdir(storageDir)).toEqual([]);
+  });
+
+  describe('TIS-620 file', () => {
+    const tis = Buffer.from([0xcb, 0xd1, 0xc7, 0xa2, 0xe9, 0xcd]); // หัวข้อ
+    const open = async (encoding: string | undefined) => {
+      await writeFile(uri.fsPath, tis);
+      ws.openTextDocument = vi.fn(async () => ({ encoding }));
+      ws.decode = vi.fn(async () => 'decoded by VS Code');
+      const diffUri = vi.fn((rel: string, _text: string) => vscode.Uri.file(`/virtual/${rel}`));
+      const exec = vi.spyOn(cmds, 'executeCommand').mockResolvedValue(undefined);
+      await showDiff(makeApp({ diffUri }), 'a.txt', uri, tis);
+      return { diffUri, right: exec.mock.calls[0][2] as vscode.Uri };
+    };
+
+    it.each(['utf8', undefined])('editor encoding %s → both sides readable Thai, ours read-only', async encoding => {
+      const { diffUri, right } = await open(encoding);
+      expect(diffUri.mock.calls).toEqual([['a.txt', 'หัวข้อ'], ['.team-sftp-local/a.txt', 'หัวข้อ']]);
+      expect(right.path).toBe('/virtual/.team-sftp-local/a.txt');
+    });
+
+    it('files.encoding already set → server side uses the same encoding, ours stays editable', async () => {
+      const { diffUri, right } = await open('windows874');
+      expect(ws.decode).toHaveBeenCalledWith(tis, { encoding: 'windows874' });
+      expect(diffUri.mock.calls).toEqual([['a.txt', 'decoded by VS Code']]);
+      expect(right).toBe(uri);
+    });
   });
 
   it('falls back to storageDir/remote-view temp file when diffUri is absent', async () => {
