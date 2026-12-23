@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
-import { AppRunner, RemoteTree, filterChildren } from '../../src/remoteExplorer';
+import { AppRunner, RemoteTree } from '../../src/remoteExplorer';
 import type { RemoteEntry } from '../../src/remote';
 import type { App } from '../../src/ui';
 
@@ -39,9 +39,6 @@ describe('RemoteTree', () => {
     expect(runSpy).toHaveBeenCalledTimes(1);
     expect(app.ctx.remote.list).toHaveBeenCalledWith('', { needStat: false });
     expect(children.map(c => c.rel)).toEqual(['a-dir', 'b-dir', 'a.txt', 'z.txt']);
-
-    await tree.getChildren({ rel: 'a-dir', isDir: true, stat: { mtime: 1, size: 0 } });
-    expect(app.ctx.remote.list).toHaveBeenCalledWith('a-dir', { needStat: false });
     tree.dispose();
   });
 
@@ -66,7 +63,7 @@ describe('RemoteTree', () => {
     tree.dispose();
   });
 
-  it('creates TreeItems with openRemote command for files and collapsed state for directories', () => {
+  it('files open on click, folders navigate on click and never expand', () => {
     const tree = new RemoteTree(vi.fn());
     const fileItem = tree.getTreeItem({ rel: 'src/index.ts', isDir: false, stat: { mtime: 1, size: 10 } });
     expect(fileItem.label).toBe('index.ts');
@@ -79,8 +76,8 @@ describe('RemoteTree', () => {
     const dirItem = tree.getTreeItem({ rel: 'src/sub', isDir: true, stat: { mtime: 1, size: 0 } });
     expect(dirItem.label).toBe('sub');
     expect(dirItem.contextValue).toBe('dir');
-    expect(dirItem.collapsibleState).toBe(vscode.TreeItemCollapsibleState.Collapsed);
-    expect(dirItem.command).toBeUndefined();
+    expect(dirItem.collapsibleState).toBe(vscode.TreeItemCollapsibleState.None);
+    expect(dirItem.command).toEqual({ command: 'teamSftp.openFolder', title: 'เข้าโฟลเดอร์', arguments: ['src/sub'] });
     tree.dispose();
   });
 
@@ -93,34 +90,39 @@ describe('RemoteTree', () => {
     tree.dispose();
   });
 
-  it('setFilter shows only matching files inside expanded folders without listing the server, and undefined restores it', async () => {
-    const app = makeApp([{ rel: 'live.txt', isDir: false, stat: { mtime: 1, size: 1 } }]);
-    const run: AppRunner = async fn => fn(app);
-    const tree = new RemoteTree(run);
-    const listener = vi.fn();
-    tree.onDidChangeTreeData(listener);
+  it('shows one folder at a time with a ".." row, which stays even when the folder cannot be read', async () => {
+    const app = makeApp([{ rel: 'a/b/x.txt', isDir: false, stat: { mtime: 1, size: 1 } }]);
+    let ok = true;
+    const tree = new RemoteTree(async fn => (ok ? fn(app) : undefined));
+    tree.open('a/b');
+    const rows = await tree.getChildren();
+    expect(app.ctx.remote.list).toHaveBeenCalledWith('a/b', { needStat: false });
+    expect(rows.map(e => e.rel)).toEqual(['a', 'a/b/x.txt']);
+    const up = tree.getTreeItem(rows[0]);
+    expect(up).toMatchObject({ label: '..', contextValue: 'up', command: { command: 'teamSftp.openFolder', arguments: ['a'] } });
 
-    tree.setFilter(['src/a/x.ts', 'src/b.ts', 'top.ts']);
-    tree.setFilter(['src/a/x.ts', 'src/b.ts', 'top.ts']); // ซ้ำ: ไม่ refresh
-    expect(listener).toHaveBeenCalledTimes(1);
-    const root = await tree.getChildren();
-    expect(root.map(e => [e.rel, e.isDir])).toEqual([['src', true], ['top.ts', false]]);
-    expect((await tree.getChildren(root[0])).map(e => e.rel)).toEqual(['src/a', 'src/b.ts']);
-    const dirItem = tree.getTreeItem(root[0]) as vscode.TreeItem & { id?: string };
-    expect(dirItem.collapsibleState).toBe(vscode.TreeItemCollapsibleState.Expanded);
-    expect(dirItem.id).toMatch(/^filter\d+:src$/);
-    expect(app.ctx.remote.list).not.toHaveBeenCalled();
-
-    tree.setFilter([]);
-    expect(await tree.getChildren()).toEqual([]);
-
-    tree.setFilter(undefined);
-    expect((await tree.getChildren()).map(e => e.rel)).toEqual(['live.txt']);
-    expect(tree.getTreeItem({ rel: 'd', isDir: true, stat: { mtime: 0, size: 0 } }).collapsibleState).toBe(vscode.TreeItemCollapsibleState.Collapsed);
+    ok = false;
+    tree.refresh();
+    expect((await tree.getChildren()).map(e => e.rel)).toEqual(['a']);
     tree.dispose();
   });
 
-  it('filterChildren does not treat a sibling with the same prefix as a child', () => {
-    expect(filterChildren(['src/x.ts', 'src2/y.ts'], 'src').map(e => e.rel)).toEqual(['src/x.ts']);
+  it('a slow folder that was left before it loaded never replaces the one opened after it', async () => {
+    let releaseSlow!: () => void;
+    const list = vi.fn(async (dir: string) => {
+      if (dir === 'slow') await new Promise<void>(res => { releaseSlow = res; });
+      return [{ rel: `${dir}/x.txt`, isDir: false, stat: { mtime: 1, size: 1 } }];
+    });
+    const tree = new RemoteTree(async fn => fn({ ctx: { remote: { list } }, ignored: () => false } as unknown as App));
+    tree.open('slow');
+    const first = tree.getChildren();
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    tree.open('fast');
+    const second = tree.getChildren();
+    expect((await second).map(e => e.rel)).toEqual(['', 'fast/x.txt']);
+    releaseSlow();
+    expect((await first).map(e => e.rel)).toEqual(['', 'fast/x.txt']);
+    expect(list).toHaveBeenCalledTimes(2);
+    tree.dispose();
   });
 });

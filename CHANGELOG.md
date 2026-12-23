@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.9
+
+- **Remote Explorer now shows one folder at a time instead of a tree.** Click a folder to go inside and **..** to go back up.
+- **Filter finds files and folders in the open folder only.** It no longer reads the whole project: each folder is listed once when you open it, and typing only narrows that list, so searching adds no load on the server. The progress, pause and continue controls for reading the file list are gone, and lists saved by earlier versions are removed.
+- **Pasted paths open with Enter.** Paste a path or site URL and press Enter to open that file, wherever it is in the project. End the path with `/` to open a folder.
+- Reconnecting or switching profile keeps the folder you have open.
+
 ## 0.4.8
 
 - **Fixed: diffs of Thai files that aren't UTF-8 (TIS-620 / Windows-874) showed `�` instead of text.** Every diff view now shows both sides as readable Thai. If VS Code is set to open the file with another encoding (`files.encoding`), the server side uses that encoding too. If it isn't set, your side is shown read-only, because saving such a file from an editor that reads it as UTF-8 would damage it.

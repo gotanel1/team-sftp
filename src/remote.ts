@@ -18,8 +18,6 @@ export interface RemoteEntry { rel: string; isDir: boolean; stat: FileStat }
 export interface ListOptions {
   /** false = ต้องการแค่ชื่อไฟล์/โฟลเดอร์ ไม่ต้องยิง SIZE/MDTM เพิ่มทีละไฟล์บน FTP ที่ไม่มี MLSD */
   needStat?: boolean;
-  /** false = ข้าม CWD เช็กโฟลเดอร์ก่อน list (ใช้กับโฟลเดอร์ย่อยที่เพิ่งได้จากแม่ ลด RTT บน FTP) */
-  checkDir?: boolean;
 }
 
 /** สิ่งที่ส่วนอื่นใช้คุยกับเซิร์ฟเวอร์ มีสองตัว: Remote (SFTP) และ FtpRemote (FTP/FTPS) */

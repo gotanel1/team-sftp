@@ -286,15 +286,14 @@ export class FtpRemote implements RemoteFs {
 
   list(relDir: string, opts?: ListOptions): Promise<RemoteEntry[]> {
     const needStat = opts?.needStat ?? true;
-    const checkDir = opts?.checkDir ?? true;
     return this.run(async c => {
       const absDir = this.abs(relDir);
-      if (checkDir) await c.cd(absDir); // โฟลเดอร์ไม่มี → 550 ทาง control connection (เหตุผลเดียวกับ get)
+      await c.cd(absDir); // โฟลเดอร์ไม่มี → 550 ทาง control connection (เหตุผลเดียวกับ get)
       const out: RemoteEntry[] = [];
       for (const f of await c.list(absDir)) {
         if (!(f.isFile || f.isDirectory) || !safeName(f.name)) continue;
         const rel = posix.join(relDir, f.name);
-        // ไม่มีเวลา (เซิร์ฟเวอร์ไม่มี MLSD): stat ทีละไฟล์เฉพาะเมื่อต้องใช้ stat (เช่น sync) ไม่ใช่ตอนค้นหา/Remote Explorer
+        // ไม่มีเวลา (เซิร์ฟเวอร์ไม่มี MLSD): stat ทีละไฟล์เฉพาะเมื่อต้องใช้ stat (เช่น sync) ไม่ใช่ตอนแสดงใน Remote Explorer
         const stat = !needStat || f.modifiedAt || f.isDirectory
           ? { mtime: toSeconds(f.modifiedAt?.getTime() ?? 0), size: f.size }
           : await this.statOf(c, this.abs(rel));

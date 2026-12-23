@@ -18,7 +18,6 @@ import { App, DirtyError, confirmProductionUpload, dirtyMessage, downloadFlow, i
 import { Watcher } from './watcher';
 import { RemoteTree } from './remoteExplorer';
 import { RemoteSearchView } from './searchView';
-export { SEARCH_LIMITS } from './searchView';
 
 const TEMPLATE = `{
   // รองรับ comment (//, /* */) และ trailing comma; ห้ามใส่ "password" ในไฟล์นี้ (ระบบจะถามแล้วเก็บใน SecretStorage ให้)
@@ -139,7 +138,6 @@ export function activate(context: vscode.ExtensionContext) {
   const uriOf: UriOf = rel => vscode.Uri.joinPath(folder.uri, rel);
 
   const watcher = new Watcher(() => app, relOf, uriOf);
-  let searchView: RemoteSearchView | undefined;
 
   const reset = () => {
     gen++;
@@ -152,7 +150,6 @@ export function activate(context: vscode.ExtensionContext) {
       void old.ctx.remote.end();
     }
     watcher.reset();
-    searchView?.reset();
     status.text = '';
     status.tooltip = undefined;
     status.backgroundColor = undefined;
@@ -281,7 +278,12 @@ export function activate(context: vscode.ExtensionContext) {
   })();
 
   const tree = new RemoteTree(run, async () => { await initActive; return active; });
-  searchView = new RemoteSearchView({ context, run, getCachedConfig, relOf, uriOf, ignoredMessage, onFilter: files => tree.setFilter(files) });
+  const searchView = new RemoteSearchView({ tree, getCachedConfig, relOf, uriOf, ignoredMessage });
+  // รายการไฟล์ทั้งโปรเจกต์ที่การค้นหาก่อน 0.4.9 เก็บไว้: ไม่ใช้แล้ว ไม่ให้ค้างใน state ของ VS Code
+  for (const k of context.workspaceState.keys()) if (k.startsWith('teamSftp.search:')) void context.workspaceState.update(k, undefined);
+  // ดับเบิลคลิกโฟลเดอร์: คลิกที่สองไปโดนแถวใหม่ที่โผล่มาใต้เมาส์ (เด้งกลับ หรือดาวน์โหลดไฟล์ที่ไม่ได้ตั้งใจ)
+  let enteredAt = 0;
+  const isDoubleClick = () => Date.now() - enteredAt < 500; // = ช่วงดับเบิลคลิกมาตรฐานของ Windows
   const cfgWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, CONFIG_REL));
   const onCfgChanged = () => { setActive(true); reset(); tree.refresh(); void refreshProfileBar(); };
   const onCfgDeleted = () => { setActive(false); reset(); tree.refresh(); };
@@ -421,8 +423,14 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('teamSftp.downloadFolder', () => run(a => downloadFolder(a, uriOf))),
     vscode.commands.registerCommand('teamSftp.refresh', () => tree.refresh()),
     vscode.commands.registerCommand('teamSftp.search', (startDir?: unknown) => {
-      const dir = typeof startDir === 'string' ? startDir.replace(/^\/+|\/+$/g, '') : '';
-      return searchView!.openSearch(dir);
+      const dir = typeof startDir === 'string' ? startDir.replace(/^\/+|\/+$/g, '') : undefined; // undefined = โฟลเดอร์ที่เปิดอยู่
+      return searchView.openSearch(dir);
+    }),
+    vscode.commands.registerCommand('teamSftp.openFolder', (dir: unknown) => {
+      if (typeof dir !== 'string' || isDoubleClick()) return;
+      if (dir && relOf(uriOf(dir)) !== dir) return void vscode.window.showErrorMessage(`Team SFTP: โฟลเดอร์ ${dir} อยู่นอกโปรเจกต์`);
+      enteredAt = Date.now();
+      tree.open(dir);
     }),
     vscode.commands.registerCommand('teamSftp.searchInFolder', async (arg?: unknown) => {
       let dir: string | undefined;
@@ -444,7 +452,7 @@ export function activate(context: vscode.ExtensionContext) {
       } else {
         const input = await vscode.window.showInputBox({
           prompt: 'ระบุโฟลเดอร์บนเซิร์ฟเวอร์ที่ต้องการค้นหา (เช่น app/themes)',
-          placeHolder: 'เว้นว่างเพื่อค้นทั้งโปรเจกต์',
+          placeHolder: 'เว้นว่างเพื่อไปโฟลเดอร์แรกสุด',
         });
         if (input === undefined) return;
         dir = input.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -453,12 +461,12 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showErrorMessage(`Team SFTP: โฟลเดอร์ ${dir} อยู่นอกโปรเจกต์`);
         return;
       }
-      return searchView!.openSearch(dir);
+      return searchView.openSearch(dir);
     }),
 
     vscode.commands.registerCommand('teamSftp.openRemote', (rel: unknown) =>
       // ไม่ใช่ path (เช่น keybinding/extension อื่นส่ง Uri หรือ object มา): ไม่ทำอะไร แทนที่จะโชว์ error ของ Node
-      typeof rel !== 'string' || !rel ? undefined : run(async a => {
+      typeof rel !== 'string' || !rel || isDoubleClick() ? undefined : run(async a => {
         const uri = uriOf(rel);
         // rel มาจาก tree แต่คำสั่งนี้เรียกจากที่อื่นได้ ต้องอยู่ในโปรเจกต์และไม่ถูก ignore
         if (relOf(uri) !== rel || a.ignored(rel)) throw new Error(`เปิด ${rel} ไม่ได้`);
@@ -889,7 +897,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('teamSftp.testConnection', () =>
       run(async a => {
         const t0 = Date.now();
-        const entries = await a.ctx.remote.list('', { needStat: false, checkDir: true });
+        const entries = await a.ctx.remote.list('', { needStat: false });
         const ms = Date.now() - t0;
         const proto = a.cfg.protocol === 'ftp' ? (a.cfg.secure ? 'FTPS' : 'FTP') : 'SFTP';
         const profPart = a.cfg.profile ? ` [${a.cfg.profile}]` : '';

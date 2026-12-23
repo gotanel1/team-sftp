@@ -39,10 +39,17 @@ export class EventEmitter<T> {
 
 export const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 } as const;
 
+export class ThemeIcon {
+  constructor(readonly id: string) {}
+}
+
 export class TreeItem {
   resourceUri?: Uri;
   command?: unknown;
   contextValue?: string;
+  description?: string;
+  tooltip?: string;
+  iconPath?: unknown;
   constructor(public label: string, public collapsibleState: number = TreeItemCollapsibleState.None) {}
 }
 

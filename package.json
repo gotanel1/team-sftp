@@ -2,7 +2,7 @@
   "name": "team-sftp",
   "displayName": "Team SFTP",
   "description": "SFTP and FTP/FTPS upload/download for teams: detects conflicts before upload so nobody overwrites a teammate's work",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "publisher": "gotanel1",
   "icon": "media/logo.png",
   "private": true,
@@ -174,12 +174,12 @@
       "view/item/context": [
         {
           "command": "teamSftp.download",
-          "when": "view == teamSftp.remote",
+          "when": "view == teamSftp.remote && viewItem != up",
           "group": "teamSftp@1"
         },
         {
           "command": "teamSftp.upload",
-          "when": "view == teamSftp.remote",
+          "when": "view == teamSftp.remote && viewItem != up",
           "group": "teamSftp@2"
         },
         {
@@ -199,7 +199,7 @@
         },
         {
           "command": "teamSftp.copyRemotePath",
-          "when": "view == teamSftp.remote",
+          "when": "view == teamSftp.remote && viewItem != up",
           "group": "teamSftp@6"
         }
       ]

@@ -185,12 +185,11 @@ describe('FtpRemote.stat / list / get', () => {
     expect(clients[0].size.mock.calls).toEqual([['/root/x/old.txt']]);
   });
 
-  it('list({ needStat: false, checkDir: false }): ข้าม SIZE/MDTM และข้าม CWD สำหรับงานค้นหา/Remote Explorer', async () => {
+  it('list({ needStat: false }): ข้าม SIZE/MDTM สำหรับ Remote Explorer', async () => {
     const f = (name: string, type: 'f' | 'd' = 'f', modifiedAt?: Date) =>
       ({ name, size: 42, modifiedAt, isFile: type === 'f', isDirectory: type === 'd', isSymbolicLink: false });
     const { r, clients } = setup({ list: async () => [f('no-mtime.php'), f('sub', 'd')] });
-    const out = await r.list('app', { needStat: false, checkDir: false });
-    expect(clients[0].cd).not.toHaveBeenCalled();
+    const out = await r.list('app', { needStat: false });
     expect(clients[0].list).toHaveBeenCalledWith('/root/app');
     expect(clients[0].size).not.toHaveBeenCalled();
     expect(clients[0].lastMod).not.toHaveBeenCalled();

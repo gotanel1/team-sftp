@@ -13,7 +13,7 @@ import { BackupStore } from '../../src/backupStore';
 import { sha1 } from '../../src/conflict';
 import { parseConfigFile } from '../../src/config';
 import { Watcher } from '../../src/watcher';
-import { SEARCH_LIMITS, activate, parseGitStatusZ, trustOnFirstUse } from '../../src/extension';
+import { activate, parseGitStatusZ, trustOnFirstUse } from '../../src/extension';
 
 const remoteInstances: any[] = [];
 const ftpInstances: any[] = [];
@@ -741,6 +741,27 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
     expect(win.showTextDocument).not.toHaveBeenCalled();
   });
 
+  it('clicking a folder shows only that folder; the second click of a double-click does nothing', async () => {
+    const h = await setupWorkspace();
+    nextRemoteImpl = { list: vi.fn(async (dir: string) => [{ rel: dir ? `${dir}/x.php` : 'a', isDir: !dir, stat: { mtime: 1, size: 1 } }]) };
+    const rows = async () => (await h.tree.getChildren()).map((e: any) => e.rel);
+    expect(await rows()).toEqual(['a']);
+
+    await h.commands.get('teamSftp.openFolder')!('a');
+    expect(await rows()).toEqual(['', 'a/x.php']);
+    await h.commands.get('teamSftp.openRemote')!('a/x.php');
+    await h.commands.get('teamSftp.openFolder')!('');
+    expect(ui.downloadFlow).not.toHaveBeenCalled();
+    expect(await rows()).toEqual(['', 'a/x.php']);
+
+    await new Promise(r => setTimeout(r, 520));
+    await h.commands.get('teamSftp.openRemote')!('a/x.php');
+    expect(ui.downloadFlow).toHaveBeenCalledOnce();
+    await h.commands.get('teamSftp.openFolder')!('../outside');
+    expect(win.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('อยู่นอกโปรเจกต์'));
+    expect(await rows()).toEqual(['', 'a/x.php']);
+  });
+
   it('openRemote ignores arguments that are not a path instead of showing a raw Node error', async () => {
     const h = await setupWorkspace();
     vi.mocked(ui.downloadFlow).mockClear();
@@ -751,188 +772,34 @@ describe('Req 7: upload, openRemote, search, syncFolder, and downloadFolder UX',
     expect(win.showErrorMessage).not.toHaveBeenCalled();
   });
 
-  function attachSearchWebview(searchView: any) {
-    const receive = new vscode.EventEmitter<unknown>();
-    const disposeEvt = new vscode.EventEmitter<void>();
-    const posted: any[] = [];
-    const view: any = {
-      webview: {
-        options: {},
-        html: '',
-        postMessage: vi.fn(async (msg: unknown) => { posted.push(msg); return true; }),
-        onDidReceiveMessage: receive.event,
-      },
-      onDidDispose: disposeEvt.event,
-    };
-    searchView.resolveWebviewView(view);
-    return {
-      view,
-      posted,
-      send: (msg: unknown) => receive.fire(msg),
-      dispose: () => disposeEvt.fire(),
-      lastState: () => [...posted].reverse().find(m => m.type === 'state')?.state,
-    };
-  }
-
-  it('search awaits workspaceState.update before reload, does not mutate cached array, and skips unreadable subdirs', async () => {
-    const h = await setupWorkspace({ host: 'example.com', port: 22, username: 'alice', remotePath: '/var/www', uploadOnSave: true, user: 'alice', ignore: ['node_modules'] });
-    const wv = attachSearchWebview(h.searchView);
-    const cachedFiles = ['a.txt', 'node_modules/x.js'];
-    const key = 'teamSftp.search:example.com:22:/var/www';
-    h.workspaceState.set(key, { files: cachedFiles, at: 1000 });
-
-    const eventsOrder: string[] = [];
-    h.context.workspaceState.update.mockImplementation(async (k: string, v: unknown) => {
-      await new Promise(r => setTimeout(r, 10));
-      if (v === undefined) h.workspaceState.delete(k);
-      else h.workspaceState.set(k, v);
-      eventsOrder.push(`update:${v === undefined ? 'clear' : 'set'}`);
-    });
-    nextRemoteImpl = {
-      list: vi.fn(async (dir: string) => {
-        if (dir === '') {
-          eventsOrder.push('list:root');
-          return [
-            { rel: 'ok.txt', isDir: false, stat: { mtime: 1, size: 1 } },
-            { rel: 'secret-dir', isDir: true, stat: { mtime: 1, size: 0 } },
-          ];
-        }
-        throw new Error('Permission denied');
-      }),
-    };
-
-    await h.commands.get('teamSftp.search')!();
-    // Focuses left sidebar Search view and does NOT mutate cached array in place
-    expect(h.executed).toContainEqual(['teamSftp.searchView.focus']);
-    expect(cachedFiles).toEqual(['a.txt', 'node_modules/x.js']);
-    expect(wv.lastState()).toMatchObject({ status: 'ready', items: ['a.txt'], totalFiles: 1 });
-    expect(wv.posted).toContainEqual({ type: 'focus' });
-
-    // Clicking reload clears cache BEFORE listing remote, then skips unreadable subdirectory
-    wv.send({ type: 'reload' });
-    await vi.waitFor(() => {
-      expect(wv.lastState()?.message).toContain('ข้าม 1 โฟลเดอร์ที่อ่านไม่ได้');
-    });
-    expect(eventsOrder.slice(0, 2)).toEqual(['update:clear', 'list:root']);
-    expect(wv.lastState()?.items).toContain('ok.txt');
-    expect(win.showErrorMessage).not.toHaveBeenCalled();
-    // Root checks dir existence (checkDir: true), discovered subdirs skip redundant CWD (checkDir: false); both skip stat
-    expect(remoteInstances[0].list).toHaveBeenCalledWith('', { needStat: false, checkDir: true });
-    expect(remoteInstances[0].list).toHaveBeenCalledWith('secret-dir', { needStat: false, checkDir: false });
-  });
-
-  it('searchInFolder searches only inside the target folder (Remote Explorer, Explorer Uri, and input box) with separate cache', async () => {
+  it('searchInFolder opens only the target folder (Remote Explorer, Explorer Uri, input box) and lists nothing below it', async () => {
     const h = await setupWorkspace();
-    const wv = attachSearchWebview(h.searchView);
-
     nextRemoteImpl = {
-      list: vi.fn(async (dir: string) => {
-        if (dir === 'app/themes') {
-          return [
-            { rel: 'app/themes/header.php', isDir: false, stat: { mtime: 1, size: 10 } },
-            { rel: 'app/themes/parts', isDir: true, stat: { mtime: 1, size: 0 } },
-          ];
-        }
-        if (dir === 'app/themes/parts') {
-          return [{ rel: 'app/themes/parts/nav.php', isDir: false, stat: { mtime: 1, size: 12 } }];
-        }
-        return [];
-      }),
+      list: vi.fn(async (dir: string) => [
+        { rel: dir ? `${dir}/parts` : 'app', isDir: true, stat: { mtime: 1, size: 0 } },
+        { rel: dir ? `${dir}/header.php` : 'index.php', isDir: false, stat: { mtime: 1, size: 1 } },
+      ]),
     };
+    const rows = async () => (await h.tree.getChildren()).map((e: any) => e.rel);
 
-    // 1. Trigger from Remote Explorer directory item
     await h.commands.get('teamSftp.searchInFolder')!({ rel: 'app/themes', isDir: true });
     expect(h.executed).toContainEqual(['teamSftp.searchView.focus']);
-    expect(remoteInstances[0].list).toHaveBeenCalledWith('app/themes', { needStat: false, checkDir: true });
-    expect(remoteInstances[0].list).toHaveBeenCalledWith('app/themes/parts', { needStat: false, checkDir: false });
-    expect(wv.lastState()).toMatchObject({
-      startDir: 'app/themes',
-      status: 'ready',
-      items: ['app/themes/header.php', 'app/themes/parts/nav.php'],
-    });
-    const folderCacheKey = 'teamSftp.search:example.com:22:/var/www:app/themes';
-    expect(h.workspaceState.get(folderCacheKey)).toMatchObject({ files: ['app/themes/header.php', 'app/themes/parts/nav.php'] });
+    expect(await rows()).toEqual(['app', 'app/themes/parts', 'app/themes/header.php']);
+    expect(remoteInstances[0].list.mock.calls).toEqual([['app/themes', { needStat: false }]]);
 
-    // Clicking reload on a subfolder search reloads the SAME subfolder
-    remoteInstances[0].list.mockClear();
-    wv.send({ type: 'reload' });
-    await vi.waitFor(() => {
-      expect(remoteInstances[0].list).toHaveBeenCalledWith('app/themes', { needStat: false, checkDir: true });
-    });
-    expect(wv.lastState()?.startDir).toBe('app/themes');
+    await h.commands.get('teamSftp.search')!(); // ปุ่มค้นหา: อยู่โฟลเดอร์เดิม ไม่อ่านใหม่
+    expect((await rows())[0]).toBe('app');
+    expect(remoteInstances[0].list).toHaveBeenCalledTimes(1);
 
-    // 2. Trigger from Explorer folder Uri (uses cached list after reload completes)
-    await vi.waitFor(() => expect(wv.lastState()?.status).toBe('ready'));
-    wv.send({ type: 'clearScope' });
-    await vi.waitFor(() => expect(wv.lastState()?.startDir).toBe(''));
-    const localSub = join(h.dir, 'app', 'themes');
+    const localSub = join(h.dir, 'app');
     await mkdir(localSub, { recursive: true });
     await h.commands.get('teamSftp.searchInFolder')!(vscode.Uri.file(localSub));
-    expect(wv.lastState()).toMatchObject({ startDir: 'app/themes', status: 'ready' });
+    expect(await rows()).toEqual(['', 'app/parts', 'app/header.php']);
 
-    // 3. Rejects traversal via Command Palette input
     vi.spyOn(win, 'showInputBox').mockResolvedValueOnce('../outside');
     await h.commands.get('teamSftp.searchInFolder')!();
     expect(win.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('อยู่นอกโปรเจกต์'));
-  });
-
-  it('search pauses at safety limits (maxDirs / maxFiles), does not cache partial results, and resumes on "ค้นหาต่อ"', async () => {
-    const origLimits = { ...SEARCH_LIMITS };
-    SEARCH_LIMITS.maxDirs = 2;
-    SEARCH_LIMITS.maxFiles = 3;
-    SEARCH_LIMITS.maxCacheFiles = 4;
-    try {
-      const h = await setupWorkspace();
-      const wv = attachSearchWebview(h.searchView);
-
-      const listed: string[] = [];
-      nextRemoteImpl = {
-        list: vi.fn(async (dir: string) => {
-          listed.push(dir);
-          if (dir === '') {
-            return [
-              { rel: 'f1.php', isDir: false, stat: { mtime: 1, size: 1 } },
-              { rel: 'd1', isDir: true, stat: { mtime: 1, size: 0 } },
-              { rel: 'd2', isDir: true, stat: { mtime: 1, size: 0 } },
-            ];
-          }
-          if (dir === 'd1') {
-            return [
-              { rel: 'd1/f2.php', isDir: false, stat: { mtime: 1, size: 1 } },
-              { rel: 'd1/f3.php', isDir: false, stat: { mtime: 1, size: 1 } },
-              { rel: 'd1/f4.php', isDir: false, stat: { mtime: 1, size: 1 } },
-            ];
-          }
-          if (dir === 'd2') {
-            return [{ rel: 'd2/f5.php', isDir: false, stat: { mtime: 1, size: 1 } }];
-          }
-          return [];
-        }),
-      };
-
-      const key = 'teamSftp.search:example.com:22:/var/www';
-      await h.commands.get('teamSftp.search')!();
-
-      // Paused after hitting maxFiles=3 while d1/f4.php and d2 remain
-      expect(listed).toEqual(['', 'd1']);
-      expect(wv.lastState()).toMatchObject({ status: 'paused', canContinue: true });
-      expect(wv.lastState()?.message).toContain('หยุดชั่วคราวเพื่อลดภาระเซิร์ฟเวอร์');
-      expect(h.workspaceState.get(key)).toBeUndefined(); // incomplete scan must NOT be cached
-
-      // Clicking "ค้นหาต่อ" resumes from pendingFiles + remaining queue without re-listing '' or 'd1'
-      wv.send({ type: 'continue' });
-
-      await vi.waitFor(() => {
-        expect(wv.lastState()?.status).toBe('ready');
-        expect(wv.lastState()?.message).toBe('5 ไฟล์');
-      });
-      expect(listed).toEqual(['', 'd1', 'd2']);
-      expect(wv.lastState()?.items).toEqual(['d1/f2.php', 'd1/f3.php', 'd1/f4.php', 'd2/f5.php', 'f1.php']);
-      // Exceeds maxCacheFiles=4, so oversized result is NOT written into workspaceState
-      expect(h.workspaceState.get(key)).toBeUndefined();
-    } finally {
-      Object.assign(SEARCH_LIMITS, origLimits);
-    }
+    expect((await rows())[0]).toBe('');
   });
 
   it('uploadMany wraps conflict loop in try/catch and supports cancellation', async () => {
@@ -1140,7 +1007,7 @@ describe('package.json new feature contributions', () => {
       expect.arrayContaining([
         { command: 'teamSftp.diffWithRemote', when: 'view == teamSftp.remote && viewItem == file', group: 'teamSftp@4' },
         { command: 'teamSftp.restoreBackup', when: 'view == teamSftp.remote && viewItem == file', group: 'teamSftp@5' },
-        { command: 'teamSftp.copyRemotePath', when: 'view == teamSftp.remote', group: 'teamSftp@6' },
+        { command: 'teamSftp.copyRemotePath', when: 'view == teamSftp.remote && viewItem != up', group: 'teamSftp@6' },
       ]),
     );
   });
@@ -1671,7 +1538,7 @@ describe('copyRemotePath, showLog, and testConnection', () => {
     vi.spyOn(win, 'showInformationMessage').mockResolvedValueOnce('ดู Log');
 
     await h.commands.get('teamSftp.testConnection')!();
-    expect(remoteInstances[0].list).toHaveBeenCalledWith('', { needStat: false, checkDir: true });
+    expect(remoteInstances[0].list).toHaveBeenCalledWith('', { needStat: false });
     expect(h.output.lines.some(l => /^\[\d{2}:\d{2}:\d{2}\] TEST CONNECTION OK SFTP bob@srv\.example\.com:2222\/srv\/app · \d+ms · 2 รายการ$/.test(l))).toBe(true);
     expect(win.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining('เชื่อมต่อสำเร็จ'), 'ดู Log');
     expect(h.output.show).toHaveBeenCalledWith(true);

@@ -16,8 +16,8 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 - **Sync Folder.** Compares the whole project with the server, shows a summary (upload / download / conflict) before it starts, and handles conflicts one by one. Deletions are listed but never synced.
 - **Download Folder.** Use it once when you start, so every file has a sync base. Bulk operations (Upload, Sync Folder and Download Folder) can be cancelled from the progress notification.
 - **Watcher.** Checks open editor tabs (`stat` first to avoid extra traffic) and notifies you if a file changes on the server.
-- **Remote Explorer.** Browse the server from the **Team SFTP** icon in the Activity Bar, like the old SFTP extension. Click a file to open it.
-- **Filter.** A **Filter** box sits directly above **Remote Explorer** in the Team SFTP sidebar on the left (also focused by the 🔍 button or right-clicking any folder → **Team SFTP: Search in Folder**). Type and Remote Explorer itself narrows to the matching files, shown inside their folders with every folder expanded; clear the box to get the full tree back. You can also paste a path in any form: `products/acrylic/index.php`, `/products/...`, the full server path, a site URL, or a local path from **Copy Path**. If that file is not in the file list read so far (or was added after the list was saved), the extension checks the server for that one file and still shows it. Press Enter when only one file matches to open it. To filter, the extension reads the remote file list once: shallow folders first (skipping per-file stat calls on FTP), with progress and a **Stop** button, pausing at 5,000 files or 500 folders with an **อ่านรายการไฟล์ต่อ** button. Completed lists are saved for this workspace so later filtering is instant; use the reload button next to the box to read the list again. At most 200 matches are shown at once.
+- **Remote Explorer.** Browse the server from the **Team SFTP** icon in the Activity Bar, one folder at a time: click a folder to go inside, **..** to go back up, and a file to open it.
+- **Filter.** A **Filter** box sits directly above **Remote Explorer** in the Team SFTP sidebar on the left (also focused by the 🔍 button). It finds files and folders by name **in the folder that is open**, not in its subfolders. It only narrows the list already on screen, so typing never adds load on the server. The open folder is shown under the box; press **×** there to go back to the top. Press Enter when one match is left to open it. To jump straight to a file elsewhere, paste its path and press Enter: `products/acrylic/index.php`, `/products/...`, the full server path, a site URL, or a local path from **Copy Path**. End a path with `/` to open a folder. The reload button next to the box reads the open folder again.
 - **Right-click Upload / Download.** Right-click files or folders in the Explorer or the Remote Explorer (multi-select works). Uploads save unsaved editors first and go through the conflict check; a folder download asks first and skips files you haven't saved.
 - **Diff with Remote.** Right-click any file in the Explorer, Editor, or Remote Explorer (or run **Team SFTP: Diff with Remote**) to compare your local copy against the live server file (read-only). If your project uses TIS-620 / Windows-874 files, set `"files.encoding": "windows874"` in the workspace settings so VS Code opens and saves them correctly; without it, diffs still show readable Thai but your side is read-only too.
 - **Upload Changed Files.** Quickly find files you changed locally by comparing them against your sync bases (without walking the remote server), so edits you already committed are found too. Review them in a multi-select picker and upload only the ones you choose. In a Git repository, files that were never synced and aren't in `git status` are listed but not ticked.
@@ -103,7 +103,7 @@ Define shared defaults at the top level and environment overrides inside `"profi
 }
 ```
 
-Click the profile item in the status bar or run **Team SFTP: Switch Profile** to switch between environments. Each profile keeps its own sync bases, local backups, and search cache.
+Click the profile item in the status bar or run **Team SFTP: Switch Profile** to switch between environments. Each profile keeps its own sync bases and local backups.
 
 ### FTP and FTPS
 
@@ -137,8 +137,8 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 | Team SFTP: Copy Remote Path | Copy the full remote path of an item in the Remote Explorer (or active file) to the clipboard |
 | Team SFTP: Test Connection | Verify server connectivity, measure latency, and log connection diagnostics |
 | Team SFTP: Reconnect | Force-close the current SFTP/FTP connection and reconnect cleanly on the next action |
-| Team SFTP: Search Remote Files | Focus the **Filter** box in the Team SFTP sidebar to filter Remote Explorer by file name (also the 🔍 button in Remote Explorer) |
-| Team SFTP: Search in Folder | Filter Remote Explorer to files inside a specific folder (right-click a folder in Explorer or Remote Explorer, or enter a folder path) |
+| Team SFTP: Search Remote Files | Focus the **Filter** box in the Team SFTP sidebar to find files and folders in the folder open in Remote Explorer (also the 🔍 button in Remote Explorer) |
+| Team SFTP: Search in Folder | Open a specific folder in Remote Explorer and focus the **Filter** box (right-click a folder in Explorer or Remote Explorer, or enter a folder path) |
 | Team SFTP: Sync Folder | Two-way sync of the whole project |
 | Team SFTP: Download Folder | Download every file and create sync bases |
 | Team SFTP: Resolve Conflicts | Go through files with conflicts, failed uploads, or server changes |
