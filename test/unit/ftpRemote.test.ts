@@ -278,7 +278,7 @@ describe('FtpRemote.stat / list / get', () => {
 });
 
 describe('FtpRemote.putAtomic', () => {
-  const tmpRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/;
+  const tmpRe = /^\/root\/\.ht-a\.txt\.[0-9a-f]{8}\.sftp-tmp$/;
 
   it('สร้างโฟลเดอร์แม่ อัปโหลดเป็น tmp แล้ว rename', async () => {
     const { r, clients } = setup();
@@ -291,7 +291,7 @@ describe('FtpRemote.putAtomic', () => {
   });
 
   const exists = () => reply(550, 'Cannot create a file when that file already exists.');
-  const bakRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
+  const bakRe = /^\/root\/\.ht-a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
 
   it.each([
     ['already exists.', exists],
@@ -346,9 +346,15 @@ describe('FtpRemote.putAtomic', () => {
     expect(clients).toHaveLength(2);
   });
 
+  it('เซิร์ฟเวอร์ห้ามเขียน .ht* (553) → ใช้ชื่อธรรมดาแทน อัปโหลดได้เหมือนเดิม', async () => {
+    const { r, clients } = setup({ uploadFrom: async (_d: unknown, f: string) => { if (f.includes('/.ht-')) throw reply(553, 'Prohibited file name'); } });
+    await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
+    expect(clients[0].rename.mock.calls).toEqual([[expect.stringMatching(/^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/), '/root/a.txt']]);
+  });
+
   it('อัปโหลดล้ม หรือ beforeRename โยน → ลบ tmp', async () => {
-    const a = setup({ uploadFrom: async () => { throw reply(553, 'Could not create file.'); } });
-    await expect(a.r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Could not create file');
+    const a = setup({ uploadFrom: async () => { throw reply(552, 'Quota exceeded.'); } });
+    await expect(a.r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Quota exceeded');
     expect(a.clients[0].remove.mock.calls[0][0]).toMatch(tmpRe);
     const b = setup();
     await expect(b.r.putAtomic('a.txt', Buffer.from('x'), async () => { throw new Error('race'); })).rejects.toThrow('race');
@@ -366,6 +372,25 @@ describe('FtpRemote: FTPS', () => {
     expect(c.useTLS.mock.calls[0][0]).toMatchObject({ host: 'h', rejectUnauthorized: false });
     expect(certVerifier).toHaveBeenCalledWith('AA:BB');
     expect(c.login).toHaveBeenCalledWith('u', 'p');
+  });
+
+  it('รอผู้ใช้ยืนยันนานกว่า connectMs ได้, กดยกเลิก → ไม่ login ไม่ retry และงานเบื้องหลังรู้ว่าห้ามถามซ้ำ', async () => {
+    const { connectMs } = REMOTE_TIMEOUTS;
+    REMOTE_TIMEOUTS.connectMs = 50;
+    try {
+      const slow = setup({}, undefined, { secure: true, certVerifier: async () => { await new Promise(res => setTimeout(res, 200)); return true; } });
+      await slow.r.stat('a');
+      expect(slow.clients).toHaveLength(1);
+      expect(slow.r.asksUser).toBe(false);
+      const certVerifier = vi.fn(async () => { throw Object.assign(new Error('ยกเลิก'), { retry: false }); });
+      const no = setup({}, undefined, { secure: true, certVerifier });
+      await expect(no.r.stat('a')).rejects.toThrow('ยกเลิก');
+      expect(certVerifier).toHaveBeenCalledTimes(1);
+      expect(no.clients[0].login).not.toHaveBeenCalled();
+      expect(no.r.asksUser).toBe(true);
+    } finally {
+      REMOTE_TIMEOUTS.connectMs = connectMs;
+    }
   });
 
   it.each([

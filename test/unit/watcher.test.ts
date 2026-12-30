@@ -115,6 +115,18 @@ describe('Watcher', () => {
     expect(a.ctx.remote.stat).toHaveBeenCalledWith('a.txt');
   });
 
+  it('does not reconnect by itself when that would open a prompt (2FA code, declined fingerprint)', async () => {
+    const a = makeApp();
+    (a.ctx.remote as any).asksUser = true;
+    win.tabGroups = { all: [{ tabs: [{ input: { uri: uriOf('a.php') } }] }] };
+    watcher = new Watcher(() => a, relOf, uriOf);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(a.ctx.remote.stat).not.toHaveBeenCalled();
+    (a.ctx.remote as any).asksUser = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(a.ctx.remote.stat).toHaveBeenCalledTimes(1);
+  });
+
   it('checks stat against base first without calling readMeta or remote.get when unchanged', async () => {
     const a = makeApp({
       base: { mtime: 100, size: 5, hash: sha1(Buffer.from('hello')) },

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+- **Private keys with a passphrase work.** Team SFTP asks for the passphrase once and keeps it in VS Code's secret storage. **Forget Password** clears it.
+- **ssh-agent works.** Set `"agent": true` to use the keys in your running agent (OpenSSH on Windows, macOS and Linux), or give a socket path or `"pageant"`.
+- **Two-factor login (2FA) works over SFTP.** When the server asks for a code, a box shows its question. Codes are never saved. After a 2FA login the connection stays open while idle, and background checks never open a prompt by themselves.
+- **The first connection to a server now asks you to confirm its fingerprint**, shown in the same form as `ssh` and `ssh-keygen -lf`. Before, it was trusted silently. No password is sent until you confirm. Servers you already use are not asked again.
+- **Security: temporary upload files are no longer readable from the web on Apache.** While a file is uploading (or if the connection drops midway) its temporary copy now has a name starting with `.ht`, which Apache refuses to serve by default. Before, a half-finished `config.php` could be opened in a browser as plain text. For Nginx, see the README.
+- Temporary files left behind by a dropped connection are removed on the next upload.
+- Servers that take the password only as a question (`keyboard-interactive`) now work with your saved password.
+
 ## 0.4.9
 
 - **Remote Explorer now shows one folder at a time instead of a tree.** Click a folder to go inside and **..** to go back up.

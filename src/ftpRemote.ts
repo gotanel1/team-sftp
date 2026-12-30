@@ -1,11 +1,10 @@
 import { Client, FTPContext } from 'basic-ftp';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import { Readable } from 'node:stream';
 import type { TLSSocket } from 'node:tls';
 import type { FileStat } from './conflict';
-import { ListOptions, REMOTE_TIMEOUTS, RemoteEntry, RemoteFs, TMP_EXT, chunked, closedError, collector, isRetryable, renameAside, safeName, withTimeout } from './remote';
+import { ListOptions, REMOTE_TIMEOUTS, RemoteEntry, RemoteFs, chunked, closedError, collector, isRetryable, putTmp, removeLeftovers, renameAside, safeName, withTimeout } from './remote';
 
 export interface FtpOptions {
   host: string;
@@ -13,14 +12,13 @@ export interface FtpOptions {
   username: string;
   password: string;
   secure: boolean; // FTPS แบบ explicit (AUTH TLS)
-  /** TOFU: รับ fingerprint256 ของใบรับรอง คืน false = ไม่ยอมต่อ */
-  certVerifier?: (fingerprint: string) => boolean;
+  /** TOFU: รับ fingerprint256 ของใบรับรอง คืน false = ไม่ตรง ไม่ยอมต่อ, โยน error = ผู้ใช้ยกเลิก */
+  certVerifier?: (fingerprint: string) => boolean | Promise<boolean>;
 }
 
 // reply ถาวรของเซิร์ฟเวอร์ที่ไม่ยอม rename ทับไฟล์ที่มีอยู่ (เช่น IIS, Pure-FTPd) ไม่ใช่ error ของ connection
 const isOverwriteRefused = (e: any) => typeof e?.code === 'number' && e.code >= 500 && /\b(?:already|file) exists\.?$/i.test(String(e.message));
 const hostDenied = (host: string, fp: string | undefined) => new Error(`Host denied: ใบรับรอง FTPS ของ ${host} ไม่ตรงกับที่จำไว้ (${fp})`);
-const hex = () => randomBytes(4).toString('hex');
 // stat กับ list ต้องได้ mtime เท่ากันเป๊ะ (fast path เอาไปเทียบกัน) เซิร์ฟเวอร์บางตัวให้เศษวินาทีไม่เท่ากัน: ใช้แค่วินาที
 const toSeconds = (ms: number) => Math.floor(ms / 1000) * 1000;
 const mlsxDate = (v: string) => Date.UTC(+v.slice(0, 4), +v.slice(4, 6) - 1, +v.slice(6, 8), +v.slice(8, 10), +v.slice(10, 12), +v.slice(12, 14));
@@ -38,6 +36,8 @@ export class FtpRemote implements RemoteFs {
   private closed = false;
   private lastProgress = 0;
   private progress = () => { this.lastProgress = Date.now(); };
+  private leftovers = new Set<string>();
+  asksUser = false; // ค้างเป็น true หลังผู้ใช้กดไม่ยืนยันใบรับรอง จนกว่าจะเชื่อมต่อใหม่ได้
   onOffline?: (offline: boolean) => void;
 
   constructor(
@@ -62,6 +62,19 @@ export class FtpRemote implements RemoteFs {
     }
     const c = (this.client = this.newClient());
     const { host, port, username, password, secure, certVerifier } = this.opts;
+    let asking = false;
+    let answeredAt = 0;
+    const verify = async (fp: string) => {
+      asking = this.asksUser = true;
+      try {
+        const ok = !certVerifier || await certVerifier(fp);
+        this.asksUser = false;
+        return ok;
+      } finally {
+        asking = false;
+        answeredAt = Date.now();
+      }
+    };
     // ครอบ connect + useTLS (upgradeSocket ของ basic-ftp ไม่มี timeout!) + login ด้วย hard timeout
     const open = async () => {
       await c.connect(host, port);
@@ -75,7 +88,7 @@ export class FtpRemote implements RemoteFs {
           c.close();
           throw hostDenied(host, fp);
         }
-        if (certVerifier && !certVerifier(fp)) {
+        if (!(await verify(fp))) {
           c.close();
           throw hostDenied(host, fp);
         }
@@ -90,7 +103,7 @@ export class FtpRemote implements RemoteFs {
       if (this.closed) { this.drop(); throw closedError(); }
       return c;
     };
-    await withTimeout(open(), REMOTE_TIMEOUTS.connectMs, 'FTP connect', () => this.drop());
+    await withTimeout(open(), REMOTE_TIMEOUTS.connectMs, 'FTP connect', () => this.drop(), () => (asking ? Date.now() : answeredAt)); // เวลาที่รอผู้ใช้ยืนยันไม่นับ
     return { client: c, reused: false };
   }
 
@@ -251,10 +264,11 @@ export class FtpRemote implements RemoteFs {
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat> {
     return this.run(async c => {
       const dst = this.abs(rel); // หลัง connect: root แบบ relative แปลงเป็น path เต็มแล้ว
-      const tmp = `${dst}.${hex()}${TMP_EXT}`;
+      let tmp = '';
+      await removeLeftovers(this.leftovers, f => c.remove(f));
       await c.ensureDir(posix.dirname(dst)); // เปลี่ยน cwd: ทุกคำสั่งในไฟล์นี้จึงใช้ path เต็ม
       try {
-        await c.uploadFrom(chunked(data, this.progress), tmp);
+        await putTmp(dst, f => c.uploadFrom(chunked(data, this.progress), f), f => { tmp = f; });
         await beforeRename();
         try {
           await c.rename(tmp, dst);
@@ -264,7 +278,7 @@ export class FtpRemote implements RemoteFs {
           await renameAside({ rename: (a, b) => c.rename(a, b), remove: f => c.remove(f) }, rel, tmp, dst);
         }
       } catch (e) {
-        await c.remove(tmp).catch(() => {});
+        await c.remove(tmp).catch((re: any) => { if (re?.code !== 550) this.leftovers.add(tmp); });
         throw e;
       }
       const s = await this.statOf(c, dst);

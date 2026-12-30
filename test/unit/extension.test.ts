@@ -13,7 +13,7 @@ import { BackupStore } from '../../src/backupStore';
 import { sha1 } from '../../src/conflict';
 import { parseConfigFile } from '../../src/config';
 import { Watcher } from '../../src/watcher';
-import { activate, parseGitStatusZ, trustOnFirstUse } from '../../src/extension';
+import { activate, parseGitStatusZ } from '../../src/extension';
 
 const remoteInstances: any[] = [];
 const ftpInstances: any[] = [];
@@ -245,6 +245,7 @@ async function setupWorkspace(
 
   activate(context);
   // Let initial async fs.stat(cfgUri) settle
+  await vi.waitFor(() => expect(executed).toContainEqual(['setContext', 'teamSftp.active', expect.any(Boolean)]));
   await flush();
 
   const h: Harness = {
@@ -539,7 +540,7 @@ describe('Req 3: dispose / reset cleanup and warnedPlainFtp scope', () => {
 
     const h = await setupWorkspace({ host: 'example.com', username: 'alice', remotePath: '/r', user: 'alice' });
     const pending = h.tree.getChildren();
-    await flush();
+    await vi.waitFor(() => expect(win.showInputBox).toHaveBeenCalled());
 
     // Dispose while showInputBox is still awaiting
     h.dispose();
@@ -568,27 +569,7 @@ describe('Req 3: dispose / reset cleanup and warnedPlainFtp scope', () => {
   });
 });
 
-describe('Req 4: trustOnFirstUse and scoped teamSftp.forgetHostKey', () => {
-  it('trustOnFirstUse rejects empty or undefined fingerprint before pinning', () => {
-    const store = new Map<string, string>();
-    const ctx: any = {
-      globalState: {
-        get: (k: string) => store.get(k),
-        update: vi.fn((k: string, v: string) => { store.set(k, v); }),
-      },
-    };
-    const trust = trustOnFirstUse(ctx, 'teamSftp.hostkey:example.com:22');
-    expect(trust('')).toBe(false);
-    expect(trust(undefined)).toBe(false);
-    expect(ctx.globalState.update).not.toHaveBeenCalled();
-
-    expect(trust('fp-1')).toBe(true);
-    expect(ctx.globalState.update).toHaveBeenCalledWith('teamSftp.hostkey:example.com:22', 'fp-1');
-    expect(trust('fp-1')).toBe(true);
-    expect(trust('fp-2')).toBe(false);
-    expect(trust('')).toBe(false);
-  });
-
+describe('Req 4: scoped teamSftp.forgetHostKey', () => {
   it('forgetHostKey forgets directly when 1 key exists and uses QuickPick when multiple exist', async () => {
     const h = await setupWorkspace({ host: 'cur.example.com', port: 22, username: 'alice', remotePath: '/r' });
     h.globalState.set('teamSftp.hostkey:cur.example.com:22', 'fp-cur');

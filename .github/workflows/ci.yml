@@ -1,0 +1,42 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # SFTP (OpenSSH) และ FTPS (ProFTPD) จริงใน Docker แล้วเปิด VS Code จริง
+  servers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      # สร้าง key ก่อน: คำสั่ง ssh-keygen ใน test-server.ps1 ใส่ passphrase ว่างแบบของ Windows PowerShell
+      - run: mkdir -p test/smoke/.key && ssh-keygen -t ed25519 -N '' -q -f test/smoke/.key/id
+      - run: ./scripts/test-server.ps1
+        shell: pwsh
+      - run: npm run test:integration
+        env: { SFTP_TEST: '1' }
+      - run: xvfb-run -a npm run test:smoke
+      - run: npm run package
+      - uses: actions/upload-artifact@v4
+        with: { name: vsix, path: '*.vsix' }

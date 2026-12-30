@@ -39,6 +39,8 @@ export class EventEmitter<T> {
 
 export const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 } as const;
 
+export const ExtensionMode = { Production: 1, Development: 2, Test: 3 } as const;
+
 export class ThemeIcon {
   constructor(readonly id: string) {}
 }

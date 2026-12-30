@@ -8,8 +8,9 @@ import { createHash } from 'node:crypto';
 import { CONFIG_FILE, CONFIG_REL, Config, ParsedConfigFile, parseConfigFile } from './config';
 import { ago, sha1 } from './conflict';
 import { hasMarkers, isBinary } from './merge';
-import { ConnectOptions, Remote, RemoteFs } from './remote';
+import { Remote, RemoteFs } from './remote';
 import { FtpRemote } from './ftpRemote';
+import { askServerPrompt, forgetPassphrase, hostKeyText, sshLogin, trustOnFirstUse } from './sshAuth';
 import { BaseStore } from './baseStore';
 import { BackupEntry, BackupStore } from './backupStore';
 import { fetchRemote, forceUpload, tryUpload } from './transfer';
@@ -26,7 +27,8 @@ const TEMPLATE = `{
   "host": "example.com",
   "port": 22, // ค่าเริ่มต้น: 22 (sftp), 21 (ftp)
   "username": "user",
-  "privateKeyPath": "~/.ssh/id_ed25519", // ใช้กับ "sftp" เท่านั้น (ถ้าใช้รหัสผ่านหรือ ftp ให้ลบบรรทัดนี้)
+  "privateKeyPath": "~/.ssh/id_ed25519", // ใช้กับ "sftp" เท่านั้น มี passphrase ได้ (ถ้าใช้รหัสผ่านหรือ ftp ให้ลบบรรทัดนี้)
+  // "agent": true, // ใช้ key จาก ssh-agent แทน privateKeyPath
   "remotePath": "/var/www/html",
   "uploadOnSave": true, // true = อัปโหลดอัตโนมัติตอน save
   "confirmUpload": false, // true = ถามยืนยันก่อนอัปโหลดทุกครั้ง (แนะนำสำหรับ Production)
@@ -533,6 +535,7 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       await context.secrets.delete(secretKeyOf(cfg));
+      await forgetPassphrase(context, root, cfg);
       reset();
       void refreshProfileBar();
       vscode.window.showInformationMessage(`ลืมรหัสผ่านของ ${cfg.username}@${cfg.host}:${cfg.port} แล้ว จะถามใหม่ตอนเชื่อมต่อครั้งถัดไป`);
@@ -973,23 +976,21 @@ async function createApp(
     return pw;
   };
 
+  // key ของ FTPS แยกจาก host key ของ SFTP แต่ขึ้นต้นเหมือนกัน Forget Host Key จึงลบให้ด้วย
+  const trust = trustOnFirstUse(context, hostKeyOf(cfg), `${cfg.host}:${cfg.port}`);
   let remote: RemoteFs;
   if (cfg.protocol === 'ftp') {
-    // key แยกจาก host key ของ SFTP แต่ขึ้นต้นเหมือนกัน Forget Host Key จึงลบให้ด้วย
-    const trust = trustOnFirstUse(context, hostKeyOf(cfg));
     remote = new FtpRemote({ host: cfg.host, port: cfg.port, username: cfg.username, password: await password(), secure: cfg.secure, certVerifier: trust }, cfg.remotePath);
     if (!cfg.secure) warnPlainFtp();
   } else {
-    const trust = trustOnFirstUse(context, hostKeyOf(cfg));
-    const opts: ConnectOptions = {
+    remote = new Remote({
       host: cfg.host,
       port: cfg.port,
       username: cfg.username,
-      hostVerifier: (key: Buffer) => trust(createHash('sha256').update(key).digest('base64')),
-    };
-    if (cfg.privateKeyPath) opts.privateKey = await readFile(path.resolve(root, cfg.privateKeyPath.replace(/^~(?=$|[\\/])/, os.homedir())));
-    else opts.password = await password();
-    remote = new Remote(opts, cfg.remotePath);
+      ...(await sshLogin(context, root, cfg, password)),
+      hostVerifier: key => trust(createHash('sha256').update(key).digest('base64'), hostKeyText(key)),
+      prompt: askServerPrompt(cfg),
+    }, cfg.remotePath);
   }
 
   const storageDir = (context.storageUri ?? context.globalStorageUri).fsPath;
@@ -1034,16 +1035,6 @@ async function createApp(
   };
   remote.onOffline = v => { offline = v; a.refreshStatus(); };
   return a;
-}
-
-/** TOFU: จำ fingerprint ครั้งแรก ครั้งต่อไปต้องตรง (host key ของ SSH และใบรับรองของ FTPS ใช้ร่วมกัน) */
-export function trustOnFirstUse(context: vscode.ExtensionContext, id: string): (fingerprint: string | undefined) => boolean {
-  let known = context.globalState.get<string>(id);
-  return fp => {
-    if (!fp) return false;
-    if (!known) { known = fp; void context.globalState.update(id, fp); }
-    return fp === known;
-  };
 }
 
 async function gitUser(cwd: string): Promise<string | undefined> {

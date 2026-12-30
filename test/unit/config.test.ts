@@ -50,7 +50,16 @@ describe('parseConfig', () => {
   it('ขาด field ที่จำเป็น', () => {
     expect(() => parseConfig(JSON.stringify({ host: 'h' }))).toThrow('team-sftp.json ต้องมี "username"');
   });
+  it('agent: true หรือ path ใช้ได้, false ในโปรไฟล์ปิดของ root, ค่าอื่นและ FTP ไม่รับ', () => {
+    expect(parseConfig(JSON.stringify({ ...ok, agent: true })).agent).toBe(true);
+    expect(parseConfig(JSON.stringify({ ...ok, agent: 'pageant' })).agent).toBe('pageant');
+    expect(parseConfig(JSON.stringify({ ...ok, agent: true, profiles: { a: { agent: false } } })).agent).toBeUndefined();
+    for (const agent of [1, '', {}]) expect(() => parseConfig(JSON.stringify({ ...ok, agent }))).toThrow(/agent/);
+    expect(() => parseConfig(JSON.stringify({ ...ok, privateKeyPath: undefined, protocol: 'ftp', agent: true }))).toThrow(/FTP.*agent/);
+  });
+
   it('ไม่รับ password ในไฟล์', () => {
+    expect(() => parseConfig(JSON.stringify({ ...ok, passphrase: 'x' }))).toThrow(/passphrase/);
     expect(() => parseConfig(JSON.stringify({ ...ok, password: 'x' }))).toThrow(/password/);
   });
   it('ไม่รับ protocol อื่น', () => {

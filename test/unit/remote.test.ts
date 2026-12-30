@@ -186,13 +186,28 @@ describe('Remote.putAtomic', () => {
     await expect(r.putAtomic('a.txt', Buffer.from('x'), async () => {})).rejects.toThrow('Permission denied');
     const deleted = clients[0].delete.mock.calls.map((c: any[]) => c[0]);
     expect(deleted).toHaveLength(1);
-    expect(deleted[0]).toMatch(/^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/);
+    expect(deleted[0]).toMatch(/^\/root\/\.ht-a\.txt\.[0-9a-f]{8}\.sftp-tmp$/);
     expect(clients[0].rename).not.toHaveBeenCalled();
   });
 
+  it('เซิร์ฟเวอร์ห้ามเขียน .ht* → ใช้ชื่อธรรมดาแทน อัปโหลดได้เหมือนเดิม', async () => {
+    const { r, clients } = setup({ ...base, posixRename: async () => '', put: async (_d: unknown, f: string) => { if (f.includes('/.ht-')) throw err('_put: Permission denied', 3); } });
+    await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
+    expect(clients[0].posixRename.mock.calls).toEqual([[expect.stringMatching(/^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/), '/root/a.txt']]);
+  });
+
+  it('สายหลุดระหว่างส่ง ลบไฟล์ชั่วคราวไม่ได้ → ต่อใหม่แล้วลบให้ก่อนส่งรอบสอง', async () => {
+    const lost = async () => { throw err('No SFTP connection available', 'ECONNRESET'); };
+    const { r, clients } = setup({ ...base, posixRename: async () => '' }, (c, i) => { if (i === 0) { c.put = vi.fn(lost); c.delete = vi.fn(lost); } });
+    await r.putAtomic('a.txt', Buffer.from('x'), async () => {});
+    expect(clients[1].delete.mock.calls).toEqual([[clients[0].put.mock.calls[0][1], true]]);
+    await r.putAtomic('b.txt', Buffer.from('x'), async () => {});
+    expect(clients[1].delete).toHaveBeenCalledTimes(1);
+  });
+
   const noPosix = async () => { throw err('posixRename: Server does not support this extended request'); };
-  const tmpRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.sftp-tmp$/;
-  const bakRe = /^\/root\/a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
+  const tmpRe = /^\/root\/\.ht-a\.txt\.[0-9a-f]{8}\.sftp-tmp$/;
+  const bakRe = /^\/root\/\.ht-a\.txt\.[0-9a-f]{8}\.bak\.sftp-tmp$/;
   const deleted = (c: any) => c.delete.mock.calls.map((x: any[]) => x[0]);
 
   it('เซิร์ฟเวอร์ไม่มี posix-rename + ไฟล์ใหม่ (dst ยังไม่มี) → ลอง rename(tmp, dst) ก่อนและสำเร็จเลย ไม่เข้า renameAside', async () => {
@@ -316,7 +331,7 @@ describe('Remote.putAtomic', () => {
     });
     await r755.putAtomic('run.sh', Buffer.from('#!/bin/sh'), async () => {});
     expect(c755[0].chmod).toHaveBeenCalledTimes(1);
-    expect(c755[0].chmod.mock.calls[0][0]).toMatch(/^\/root\/run\.sh\.[0-9a-f]{8}\.sftp-tmp$/);
+    expect(c755[0].chmod.mock.calls[0][0]).toMatch(/^\/root\/\.ht-run\.sh\.[0-9a-f]{8}\.sftp-tmp$/);
     expect(c755[0].chmod.mock.calls[0][1]).toBe(0o755);
     expect(order).toEqual(['chmod:755', 'rename']);
 

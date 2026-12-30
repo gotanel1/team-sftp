@@ -10,9 +10,17 @@ export interface ConnectOptions {
   port: number;
   username: string;
   privateKey?: Buffer;
+  passphrase?: string;
+  agent?: string;
   password?: string;
-  hostVerifier?: (key: Buffer) => boolean;
+  /** false = host key ไม่ตรง ไม่ยอมต่อ, โยน error = ยกเลิกด้วย error นั้น */
+  hostVerifier?: (key: Buffer) => boolean | Promise<boolean>;
+  /** ให้ผู้ใช้ตอบสิ่งที่เซิร์ฟเวอร์ถามตอนล็อกอิน (เช่น รหัส 2FA) โยน error = ยกเลิก */
+  prompt?: (text: string, hidden: boolean) => Promise<string>;
 }
+
+const TWO_FACTOR_MS = 60_000; // ตอบแล้วเซิร์ฟเวอร์อาจยังรอกดยืนยันในมือถือ
+const isPasswordPrompt = (text: string) => /password/i.test(text) && !/one.?time|otp|token|new|verif/i.test(text);
 
 export interface RemoteEntry { rel: string; isDir: boolean; stat: FileStat }
 export interface ListOptions {
@@ -23,6 +31,8 @@ export interface ListOptions {
 /** สิ่งที่ส่วนอื่นใช้คุยกับเซิร์ฟเวอร์ มีสองตัว: Remote (SFTP) และ FtpRemote (FTP/FTPS) */
 export interface RemoteFs {
   onOffline?: (offline: boolean) => void;
+  /** ถ้าสั่งงานตอนนี้จะมีหน้าต่างถามผู้ใช้ (รหัส 2FA หรือ fingerprint ที่เพิ่งกดไม่ยืนยัน): งานเบื้องหลังห้ามเริ่มเอง */
+  readonly asksUser?: boolean;
   stat(rel: string): Promise<FileStat | undefined>;
   /** ไฟล์ไม่มี → error ที่ readMeta รู้จัก (code 2/ENOENT ของ SFTP, 550 ของ FTP) */
   get(rel: string): Promise<Buffer>;
@@ -35,6 +45,30 @@ export interface RemoteFs {
 }
 
 export const TMP_EXT = '.sftp-tmp';
+const hex = () => randomBytes(4).toString('hex');
+/**
+ * ชื่อไฟล์ชั่วคราวในโฟลเดอร์เดียวกับไฟล์จริง (ย้ายข้ามโฟลเดอร์แล้วกลุ่ม/สิทธิ์ของไฟล์อาจเปลี่ยน)
+ * ขึ้นต้น .ht: Apache ไม่เสิร์ฟ .ht* ตั้งแต่ค่าเริ่มต้น ไม่งั้น config.php ที่ค้างเป็น .sftp-tmp จะเปิดอ่านผ่านเว็บได้
+ */
+export const tmpPath = (dst: string, suffix = '') => posix.join(posix.dirname(dst), `.ht-${posix.basename(dst)}.${hex()}${suffix}${TMP_EXT}`);
+const isDenied = (e: any) => [3, 'EACCES', 550, 553].includes(e?.code) || /permission denied/i.test(String(e?.message));
+
+/** ส่งขึ้นเป็นไฟล์ชั่วคราว เซิร์ฟเวอร์ที่ห้ามเขียน .ht* → ใช้ชื่อธรรมดาแทน (onPath บอกชื่อที่กำลังใช้) */
+export async function putTmp(dst: string, put: (tmp: string) => Promise<unknown>, onPath: (tmp: string) => void): Promise<void> {
+  const send = (tmp: string) => { onPath(tmp); return put(tmp); };
+  await send(tmpPath(dst)).catch(e => {
+    if (!isDenied(e)) throw e;
+    return send(`${dst}.${hex()}${TMP_EXT}`);
+  });
+}
+
+/** ลบไฟล์ชั่วคราวที่ลบไม่ได้ตอนสายหลุด */
+export async function removeLeftovers(leftovers: Set<string>, remove: (path: string) => Promise<unknown>): Promise<void> {
+  for (const f of leftovers) {
+    await remove(f).catch(e => { if (isRetryable(e)) throw e; });
+    leftovers.delete(f);
+  }
+}
 
 const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTCONN', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ERR_NOT_CONNECTED',
   'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'ENETDOWN']); // เน็ตหลุด/DNS ล้ม: ต่อใหม่ได้เมื่อเน็ตกลับมา
@@ -106,7 +140,7 @@ function forceCloseSftp(c: SftpClient | undefined) {
  * ย้ายกลับไม่ได้ → error ที่บอกชื่อไฟล์เดิม และห้าม retry (retry: false): retry จะเห็นไฟล์หายแล้วตัดสินผิด
  */
 export async function renameAside(ops: { rename(from: string, to: string): Promise<unknown>; remove(path: string): Promise<unknown> }, rel: string, tmp: string, dst: string) {
-  const bak = `${dst}.${randomBytes(4).toString('hex')}.bak${TMP_EXT}`;
+  const bak = tmpPath(dst, '.bak');
   // ตอบกลับหายระหว่างย้าย: เซิร์ฟเวอร์อาจย้ายไปแล้ว ห้าม retry (retry จะเห็นไฟล์หาย) และบอกว่าไฟล์เดิมอาจอยู่ที่ไหน
   await ops.rename(dst, bak).catch((e: any) => {
     throw Object.assign(new Error(`${rel}: ย้ายไฟล์เดิมออกไม่สำเร็จ ถ้าไฟล์หายจากเซิร์ฟเวอร์ให้ดูที่ ${bak} (${e?.message ?? e})`), { retry: false });
@@ -132,8 +166,11 @@ export class Remote implements RemoteFs {
   // client ของงานที่กำลังรัน: คำสั่งที่เรียกจากในงานนั้น (beforeRename → stat) ใช้ connection เดิมเลย ไม่รอคิวตัวเองจน deadlock และไม่ retry ซ้อน
   private current = new AsyncLocalStorage<SftpClient>();
   private closed = false;
+  private interactive = false; // ล็อกอินครั้งล่าสุดผู้ใช้ต้องพิมพ์รหัสเอง หรือกดยกเลิก
+  private abortLogin?: (e: unknown) => void; // มีค่าเฉพาะระหว่างล็อกอิน
   private lastProgress = 0;
   private progress = () => { this.lastProgress = Date.now(); };
+  private leftovers = new Set<string>();
   onOffline?: (offline: boolean) => void;
 
   constructor(
@@ -147,10 +184,17 @@ export class Remote implements RemoteFs {
     return posix.join(this.root, rel);
   }
 
-  /** ใช้ connection เดียวกันสำหรับงานที่ต่อคิว; ถ้าปล่อยว่างนานเกิน idleReconnectMs ตัดต่อใหม่กัน NAT ตัดเงียบ */
+  get asksUser() {
+    return this.interactive && !this.conn;
+  }
+
+  /**
+   * ใช้ connection เดียวกันสำหรับงานที่ต่อคิว; ถ้าปล่อยว่างนานเกิน idleReconnectMs ตัดต่อใหม่กัน NAT ตัดเงียบ
+   * ยกเว้น 2FA: ต่อใหม่ = ถามรหัสอีกรอบ จึงใช้สายเดิมไปจน keepalive พบว่าหลุดจริง
+   */
   private connect(): { conn: Promise<SftpClient>; reused: boolean } {
     if (this.closed) return { conn: Promise.reject(closedError()), reused: false };
-    if (this.conn && this.lastActivity > 0 && Date.now() - this.lastActivity > REMOTE_TIMEOUTS.idleReconnectMs) {
+    if (this.conn && !this.interactive && this.lastActivity > 0 && Date.now() - this.lastActivity > REMOTE_TIMEOUTS.idleReconnectMs) {
       const stale = this.conn;
       this.conn = undefined;
       this.lastActivity = 0;
@@ -158,16 +202,81 @@ export class Remote implements RemoteFs {
     }
     if (this.conn) return { conn: this.conn, reused: true };
     const c = this.newClient();
+    const { hostVerifier, prompt, ...login } = this.opts;
+    let abort!: (e: unknown) => void;
+    const aborted = new Promise<never>((_, reject) => {
+      abort = this.abortLogin = e => { reject(e); forceCloseSftp(c); };
+    });
+    let asking = 0;
+    let answeredAt = 0;
+    // เวลาที่รอผู้ใช้ตอบไม่นับเป็น timeout ผู้ใช้ยกเลิก = จบการเชื่อมต่อนี้ด้วย error นั้น (คืน undefined)
+    const ask = async <T>(fn: () => T | Promise<T>, extraMs = 0): Promise<T | undefined> => {
+      asking++;
+      try {
+        return await fn();
+      } catch (e) {
+        this.interactive = true;
+        abort(e);
+        return undefined;
+      } finally {
+        asking--;
+        answeredAt = Date.now() + extraMs;
+      }
+    };
+
+    // ลองเฉพาะวิธีที่เซิร์ฟเวอร์เปิดรับ: วิธีที่ปิดไว้ก็ถูกนับเป็นล็อกอินผิด (fail2ban)
+    const methods: string[] = [];
+    if (login.privateKey) methods.push('publickey');
+    if (login.agent) methods.push('agent');
+    if (login.password !== undefined) methods.push('password');
+    if (prompt) methods.push(...Array(3).fill('keyboard-interactive')); // พิมพ์รหัส 2FA ผิดได้เหมือน ssh
+    let last = '';
+    let typed = false;
+    let retryPrompt = true; // false = คำตอบรอบก่อนมาจากรหัสที่จำไว้ล้วนๆ ลองซ้ำก็ผิดเหมือนเดิม
+    const authHandler = (left: string[] | null, partial: boolean | null) => {
+      if (!left) return 'none'; // ถามก่อนว่าเซิร์ฟเวอร์เปิดรับวิธีไหน
+      if (last === 'password' && !partial) retryPrompt = false;
+      const i = methods.findIndex(m => left.includes(m === 'agent' ? 'publickey' : m));
+      if (i < 0 || (methods[i] === 'keyboard-interactive' && !retryPrompt)) return false;
+      [last] = methods.splice(i, 1);
+      if (last === 'keyboard-interactive') retryPrompt = false;
+      return last;
+    };
+    if (prompt) {
+      c.on('keyboard-interactive', (_name: string, instructions: string, _lang: string, prompts: { prompt: string; echo?: boolean }[], finish: (answers: string[]) => void) => {
+        void ask(async () => {
+          const answers: string[] = [];
+          for (const q of prompts) {
+            if (login.password !== undefined && isPasswordPrompt(q.prompt)) {
+              answers.push(login.password);
+            } else {
+              typed = retryPrompt = true;
+              answers.push(await prompt(`${instructions} ${q.prompt}`.trim(), !q.echo));
+            }
+          }
+          return answers;
+        }, TWO_FACTOR_MS).then(answers => { if (answers) finish(answers); });
+      });
+    }
     const connectPromise = c.connect({
-      ...this.opts,
-      readyTimeout: REMOTE_TIMEOUTS.connectMs,
+      ...login,
+      hostVerifier: hostVerifier && ((key: Buffer, verify: (ok: boolean) => void) => {
+        void ask(() => hostVerifier(key)).then(ok => { if (ok !== undefined && this.conn === p) verify(ok); });
+      }),
+      tryKeyboard: Boolean(prompt),
+      authHandler: authHandler as any,
+      readyTimeout: 0, // withTimeout ข้างล่างจับเวลาแทน เพราะต้องหยุดนับระหว่างรอผู้ใช้
       keepaliveInterval: 15_000,
       keepaliveCountMax: 3,
-    }).then(() => c);
-    const p = withTimeout(connectPromise, REMOTE_TIMEOUTS.connectMs, 'SFTP connect', () => {
+    }).then(() => {
+      this.abortLogin = undefined;
+      this.interactive = typed;
+      return c;
+    });
+    const p = withTimeout(Promise.race([connectPromise, aborted]), REMOTE_TIMEOUTS.connectMs, 'SFTP connect', () => {
       if (this.conn === p) this.conn = undefined;
       forceCloseSftp(c);
-    });
+    }, () => (asking ? Date.now() : answeredAt));
     c.on('close', () => { if (this.conn === p) this.conn = undefined; });
     this.conn = p;
     return { conn: p, reused: false };
@@ -258,10 +367,11 @@ export class Remote implements RemoteFs {
   putAtomic(rel: string, data: Buffer, beforeRename: () => Promise<void>): Promise<FileStat> {
     const dst = this.abs(rel);
     return this.run(async c => {
-      const tmp = `${dst}.${randomBytes(4).toString('hex')}${TMP_EXT}`;
+      let tmp = '';
+      await removeLeftovers(this.leftovers, f => c.delete(f, true));
       await this.ensureDir(c, posix.dirname(dst));
       try {
-        await c.put(chunked(data, this.progress), tmp);
+        await putTmp(dst, f => c.put(chunked(data, this.progress), f), f => { tmp = f; });
         await beforeRename();
         // รักษาสิทธิ์ไฟล์เดิมบน Linux (เช่น 0755, 0600) ถ้าไฟล์ปลายทางมีอยู่แล้ว
         const prev = await c.stat(dst).catch((e: any) => {
@@ -282,13 +392,12 @@ export class Remote implements RemoteFs {
             // ลอง rename ธรรมดาก่อน (สำเร็จสำหรับไฟล์ใหม่ หรือเซิร์ฟเวอร์ที่ยอม rename ทับ)
             await c.rename(tmp, dst);
           } catch (re: any) {
-            const denied = re?.code === 3 || re?.code === 'EACCES' || /permission denied/i.test(String(re?.message));
-            if (isRetryable(re) || denied || !existed) throw re;
+            if (isRetryable(re) || isDenied(re) || !existed) throw re;
             await renameAside({ rename: (a, b) => c.rename(a, b), remove: f => c.delete(f, true) }, rel, tmp, dst);
           }
         }
       } catch (e) {
-        await c.delete(tmp, true).catch(() => {});
+        await c.delete(tmp, true).catch(() => { this.leftovers.add(tmp); });
         throw e;
       }
       const s = await c.stat(dst);
@@ -317,6 +426,7 @@ export class Remote implements RemoteFs {
 
   async end(): Promise<void> {
     this.closed = true;
+    this.abortLogin?.(closedError()); // ไม่รอคนตอบรหัสของสายที่ไม่ใช้แล้ว
     const conn = this.conn;
     this.conn = undefined;
     const c = await conn?.catch(() => undefined);

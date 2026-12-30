@@ -5,6 +5,7 @@ export interface Config {
   port: number;
   username: string;
   privateKeyPath?: string;
+  agent?: true | string; // true = ssh-agent ของระบบ, string = path ของ socket/pipe หรือ "pageant"
   remotePath: string;
   uploadOnSave: boolean;
   ignore: string[];
@@ -137,9 +138,10 @@ export function stripJsonComments(text: string): string {
 }
 
 function validateFields(obj: Record<string, any>, profileName?: string): void {
-  if ('password' in obj) {
+  for (const k of ['password', 'passphrase']) {
+    if (!(k in obj)) continue;
     const where = profileName ? `โปรไฟล์ "${profileName}" ของ ${CONFIG_FILE}` : CONFIG_FILE;
-    throw new Error(`อย่าใส่ "password" ใน ${where} ให้ใช้ privateKeyPath หรือเว้นไว้ แล้วระบบจะถามรหัสผ่านและเก็บใน SecretStorage ให้`);
+    throw new Error(`อย่าใส่ "${k}" ใน ${where} ให้ใช้ privateKeyPath หรือเว้นไว้ แล้วระบบจะถามรหัสผ่านและเก็บใน SecretStorage ให้`);
   }
   const prefix = profileName ? `${CONFIG_FILE}: โปรไฟล์ "${profileName}"` : `${CONFIG_FILE}:`;
   const bad = (k: string, what: string) => {
@@ -156,6 +158,7 @@ function validateFields(obj: Record<string, any>, profileName?: string): void {
   if (obj.uploadOnSave !== undefined && typeof obj.uploadOnSave !== 'boolean') bad('uploadOnSave', 'true หรือ false');
   if (obj.confirmUpload !== undefined && typeof obj.confirmUpload !== 'boolean') bad('confirmUpload', 'true หรือ false');
   if (obj.danger !== undefined && typeof obj.danger !== 'boolean') bad('danger', 'true หรือ false');
+  if (obj.agent !== undefined && typeof obj.agent !== 'boolean' && !(typeof obj.agent === 'string' && obj.agent)) bad('agent', 'true, false หรือ path ของ ssh-agent');
   for (const k of ['privateKeyPath', 'user']) {
     if (obj[k] !== undefined && typeof obj[k] !== 'string') bad(k, 'string');
   }
@@ -176,8 +179,9 @@ function resolveConfig(root: Record<string, any>, prof?: Record<string, any>, pr
   const rootProtocol: 'sftp' | 'ftp' = root.protocol ?? 'sftp';
   const protocol: 'sftp' | 'ftp' = prof?.protocol ?? rootProtocol;
   const privateKeyPath: string | undefined = prof?.privateKeyPath ?? root.privateKeyPath;
-  if (protocol === 'ftp' && privateKeyPath !== undefined) {
-    throw new Error(`${CONFIG_FILE}: FTP ใช้ "privateKeyPath" ไม่ได้ ให้ลบออก แล้วระบบจะถามรหัสผ่านและเก็บใน SecretStorage ให้`);
+  const agent: true | string | undefined = (prof?.agent ?? root.agent) || undefined;
+  if (protocol === 'ftp' && (privateKeyPath !== undefined || agent)) {
+    throw new Error(`${CONFIG_FILE}: FTP ใช้ "${agent ? 'agent' : 'privateKeyPath'}" ไม่ได้ ให้ลบออก แล้วระบบจะถามรหัสผ่านและเก็บใน SecretStorage ให้`);
   }
 
   const defaultPort = protocol === 'ftp' ? 21 : 22;
@@ -198,6 +202,7 @@ function resolveConfig(root: Record<string, any>, prof?: Record<string, any>, pr
     port,
     username,
     privateKeyPath,
+    agent,
     remotePath: (remotePathRaw as string).replace(/\/+$/, '') || '/',
     uploadOnSave: prof?.uploadOnSave ?? root.uploadOnSave ?? true,
     ignore: [...new Set([...ALWAYS_IGNORE, ...(root.ignore ?? []), ...(prof?.ignore ?? [])])],

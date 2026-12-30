@@ -60,7 +60,7 @@ export class Watcher implements vscode.Disposable {
     const a = this.app();
     const rel = this.relOf(uri);
     // busy: ไฟล์กำลังอัปโหลด/ดาวน์โหลดอยู่ รอบหน้าค่อยดู
-    if (!a || !rel || a.ignored(rel) || a.pending.has(rel) || busy(rel)) return true;
+    if (!a || !rel || a.ignored(rel) || a.pending.has(rel) || busy(rel) || a.ctx.remote.asksUser) return true;
     let found: Found | undefined;
     try {
       // serial: ไม่ตรวจระหว่างที่ไฟล์นี้กำลังอัปโหลด ไม่งั้นจะเห็นไฟล์ที่ตัวเองเพิ่งอัปเป็นของคนอื่น
