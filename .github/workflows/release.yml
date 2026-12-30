@@ -1,0 +1,29 @@
+# push tag เช่น v0.5.1 → รันทุกเทสต์ แล้วสร้าง GitHub Release พร้อม .vsix ส่วน VS Code Marketplace อัปเอง
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: vsix }
+      - name: Publish (the tag must match the packaged version and have release notes)
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test -f "team-sftp-$version.vsix"
+          awk -v h="## $version" '$0 == h {on=1; next} /^## /{on=0} on' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          gh release create "$GITHUB_REF_NAME" "team-sftp-$version.vsix" --title "$GITHUB_REF_NAME" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

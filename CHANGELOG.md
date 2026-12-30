@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Updated `minimatch`, which reads your `ignore` patterns, to a version without a known slowdown on crafted patterns.
+
 ## 0.5.0
 
 - **Private keys with a passphrase work.** Team SFTP asks for the passphrase once and keeps it in VS Code's secret storage. **Forget Password** clears it.

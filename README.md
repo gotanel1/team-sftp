@@ -1,5 +1,7 @@
 # Team SFTP
 
+[![CI](https://github.com/gotanel1/team-sftp/actions/workflows/ci.yml/badge.svg)](https://github.com/gotanel1/team-sftp/actions/workflows/ci.yml)
+
 SFTP and FTP/FTPS upload and download for teams that edit files on the same server. Before every upload, Team SFTP checks whether a teammate changed the file since you last synced it. If they did, it stops and lets you compare, merge, overwrite or cancel, so nobody's work is lost by accident.
 
 > The extension's messages are in Thai.
@@ -32,6 +34,8 @@ SFTP and FTP/FTPS upload and download for teams that edit files on the same serv
 - **Every teammate needs Team SFTP.** It records who uploaded each file in a `.sftp-meta/` folder under `remotePath`. Uploads made with other tools are still detected as conflicts, but the editor's name is shown as unknown.
 
 ## Getting started
+
+Install **Team SFTP** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=gotanel1.team-sftp), or download the `.vsix` from [Releases](https://github.com/gotanel1/team-sftp/releases) and run **Extensions: Install from VSIX...**.
 
 1. Run **Team SFTP: Config** from the Command Palette. It creates `.vscode/team-sftp.json` with a full commented starter template covering all supported options (including a commented multi-profile example):
 
@@ -166,6 +170,10 @@ Conflict checks, safe uploads and `.sftp-meta` work the same as over SFTP. If th
 - FTPS means explicit TLS (`AUTH TLS`). Implicit FTPS (usually port 990) isn't supported.
 - Operations are serialized on a single connection for disconnect safety (both SFTP and FTP), so large Sync Folder and Download Folder runs proceed one request at a time—and are slower over FTP/FTPS because each transfer opens a data connection.
 
+## Contributing
+
+Bug reports and pull requests are welcome, in Thai or English. See [CONTRIBUTING.md](CONTRIBUTING.md) for the build and tests, and [SECURITY.md](SECURITY.md) to report a security problem privately.
+
 ## License
 
-MIT. Bundled third-party packages are listed in `THIRD-PARTY-NOTICES.md`.
+[MIT](LICENSE). Bundled third-party packages are listed in `THIRD-PARTY-NOTICES.md`.
