@@ -141,7 +141,14 @@ export class FtpRemote implements RemoteFs {
           // basic-ftp ก็ดู getCipher() ก่อนเริ่มส่ง: บังคับให้รอ handshake จริง ไม่งั้นไฟล์ว่างปิดสายกลาง handshake จนอัปโหลดไม่ได้
           const getCipher = s.getCipher;
           s.getCipher = () => undefined as any;
-          s.once('secureConnect', () => { s.getCipher = getCipher; clear(); check(); });
+          s.once('secureConnect', () => {
+            s.getCipher = getCipher;
+            clear();
+            check();
+            // ไฟล์ว่างปิดสายทันที: ถ้าข้อความจบ handshake ยังค้างอยู่ในเครื่อง เซิร์ฟเวอร์จะเห็นสายหลุดกลาง handshake
+            // write ว่างไม่ส่งข้อมูล แต่ Node จะส่งของที่ค้างให้หมดก่อนปิดสาย
+            if (!s.destroyed) s.write(Buffer.alloc(0));
+          });
         }
         return res;
       },

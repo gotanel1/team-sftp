@@ -16,6 +16,7 @@ function dataSocket(fingerprint256: string | undefined, reused = false, ready = 
     isSessionReused: () => reused,
     getPeerCertificate: () => (fingerprint256 !== undefined ? { fingerprint256 } : {}),
     destroy(e: Error) { this.destroyed = true; this.err = e; },
+    write: vi.fn(),
   });
 }
 
@@ -480,6 +481,16 @@ describe('FtpRemote: FTPS', () => {
     }, { secure: true, certVerifier: () => true });
     await expect(r.get('a')).rejects.toThrow(/Host denied/);
     expect(clients[0].got).toBeUndefined();
+  });
+
+  it.each([['AA:BB', 1], ['EVIL', 0]])('ใบรับรองของ data connection เป็น %s → write ว่างหลัง handshake %i ครั้ง (ส่ง handshake ให้หมดก่อนไฟล์ว่างปิดสาย เครื่องปลอมต้องไม่ได้อะไรเลย)', async (cert, times) => {
+    let sock: any;
+    const { r } = setup({}, c => {
+      c.dataCert = cert;
+      c.uploadFrom = async () => { await c.transfer(() => {}).finally(() => { sock = c.ftp.dataSocket; }); };
+    }, { secure: true, certVerifier: () => true });
+    await r.putAtomic('empty.txt', Buffer.alloc(0), async () => {}).catch(() => {});
+    expect(sock.write.mock.calls).toEqual(Array(times).fill([Buffer.alloc(0)]));
   });
 
   it('getCipher() ต้องยังไม่มีค่าจนกว่า handshake จะเสร็จ (basic-ftp ใช้ตัดสินว่าเริ่มส่งได้ ไม่งั้นไฟล์ว่างอัปโหลดไม่ได้)', async () => {

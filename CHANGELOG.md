@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fixed: uploading an empty file over FTPS sometimes failed** with `SSL alert number 50`, mostly on a busy computer or a fast connection. Files with content were not affected.
 - Updated `minimatch`, which reads your `ignore` patterns, to a version without a known slowdown on crafted patterns.
 
 ## 0.5.0
